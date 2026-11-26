@@ -88,8 +88,8 @@ llvm-nm --defined-only k.hsaco | awk '$2 == "T" {print $3}'
 ```
 
 - **Keeping wall time low with AOT compiles:**
-  1. **Async compile/GPU overlap (biggest win):** Because SALBO tracks in-flight `_pending` configs automatically, call `next_batch = opt.ask(batch_size)` while the GPU is still benchmarking `cur_batch` and compile `next_batch` across 8-16 CPU cores in a background thread. Most AOT compile time disappears completely behind GPU execution.
-  2. **Match batch size to CPU cores (`ask(16)` + Thompson sampling):** Keeps all CPU cores busy during parallel compiles and cuts RF refits by 16x.
+  1. **Phase-separated parallel batch compiles (default, safe on all hardware):** Call `batch = opt.ask(8..16)`, compile the whole batch across all CPU cores (`ThreadPoolExecutor`), **wait for all compiler processes to exit**, and only then benchmark the batch on the GPU. Keeping the CPU idle during GPU timing is critical on APUs and unified-memory systems (e.g., Strix Halo, MI300A) where concurrent `amdclang++` processes share package TDP and memory bandwidth and distort kernel timings by 5-10%.
+  2. **Async compile/GPU overlap (discrete GPUs only):** On discrete GPUs with an independent power budget and dedicated VRAM, you can optionally overlap compiling `opt.ask(...)` in a background thread while the GPU benchmarks the current batch (`_pending` tracking avoids duplicate proposals). Do not enable this on APUs.
   3. **Cache `.hsaco` + symbol files on disk:** Key by `(config, layout, arch)` so moving to new matrix sizes or resuming a run costs `0.0 s` compile time.
   4. **Persistent GPU runner + tuned `MinTime`:** Keep one `--server` process alive (e.g. Google Benchmark with `UseManualTime()`, `MinTime(0.15)`, `hipModuleLoad`, and `HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` spill detection) so GPU buffers are allocated once and timings finish ~3x faster than Google Benchmark's default `0.5 s` window.
   5. **Clear stale spill caches when switching compilers:** Discard old `hipRTC` spill/scratch caches before starting an AOT retune so AOT-valid configs are not falsely excluded.

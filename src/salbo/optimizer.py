@@ -232,6 +232,8 @@ class Optimizer:
         self,
         extra_X: np.ndarray | None = None,
         extra_Y: np.ndarray | None = None,
+        *,
+        refit_feasibility: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Fit feasibility classifier and regression surrogate on current observations (+ optional fantasy)."""
         self._fit_step += 1
@@ -240,8 +242,9 @@ class Optimizer:
         all_cfgs = [o.config for o in self.observations]
         all_ctxs = [o.context for o in self.observations]
         X_all = self.encoder.transform(all_cfgs, all_ctxs)
-        y_feas = np.array([1 if o.feasible else 0 for o in self.observations], dtype=np.int32)
-        self.feasibility.fit(X_all, y_feas, seed=fit_seed)
+        if refit_feasibility:
+            y_feas = np.array([1 if o.feasible else 0 for o in self.observations], dtype=np.int32)
+            self.feasibility.fit(X_all, y_feas, seed=fit_seed)
 
         feas_idx = [i for i, o in enumerate(self.observations) if o.feasible]
         X_feas = X_all[feas_idx]
@@ -406,7 +409,11 @@ class Optimizer:
                 y_pend = mu_pend
             fantasy_X_list.append(X_pend)
             fantasy_Y_list.append(y_pend)
-            self._fit_models(np.vstack(fantasy_X_list), np.vstack(fantasy_Y_list))
+            self._fit_models(
+                np.vstack(fantasy_X_list),
+                np.vstack(fantasy_Y_list),
+                refit_feasibility=False,
+            )
 
         best_loss = self._incumbent_loss(context)
         best_scalar_val = self._incumbent_worst_gap(best_loss, context)
@@ -519,7 +526,11 @@ class Optimizer:
                     Y_new, _ = self.surrogate.predict(X_new)
                 fantasy_X_list.append(X_new)
                 fantasy_Y_list.append(Y_new)
-                self._fit_models(np.vstack(fantasy_X_list), np.vstack(fantasy_Y_list))
+                self._fit_models(
+                    np.vstack(fantasy_X_list),
+                    np.vstack(fantasy_Y_list),
+                    refit_feasibility=False,
+                )
         return picked
 
     def _ask_thompson(
