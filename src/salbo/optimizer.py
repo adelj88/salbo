@@ -63,6 +63,7 @@ class Optimizer:
         self._rng = np.random.default_rng(self.seed)
         self._fit_step = 0
         self._dirty = True
+        self._feas_dirty = True
 
         self.observations: list[Observation] = []
         self._seen: set[tuple[Any, ...]] = set()
@@ -95,6 +96,7 @@ class Optimizer:
         self._pending.pop(key, None)
         self._seen.add(key)
         self._dirty = True
+        self._feas_dirty = True
 
         if context is not None:
             self.encoder.ensure_context_keys(context)
@@ -245,6 +247,7 @@ class Optimizer:
         if refit_feasibility:
             y_feas = np.array([1 if o.feasible else 0 for o in self.observations], dtype=np.int32)
             self.feasibility.fit(X_all, y_feas, seed=fit_seed)
+            self._feas_dirty = False
 
         feas_idx = [i for i, o in enumerate(self.observations) if o.feasible]
         X_feas = X_all[feas_idx]
@@ -368,12 +371,14 @@ class Optimizer:
             if self.observations and any(not o.feasible for o in self.observations) and any(
                 o.feasible for o in self.observations
             ):
-                all_cfgs = [o.config for o in self.observations]
-                all_ctxs = [o.context for o in self.observations]
-                X_all = self.encoder.transform(all_cfgs, all_ctxs)
-                y_feas = np.array([1 if o.feasible else 0 for o in self.observations], dtype=np.int32)
-                self._fit_step += 1
-                self.feasibility.fit(X_all, y_feas, seed=self.seed + self._fit_step)
+                if self._feas_dirty:
+                    all_cfgs = [o.config for o in self.observations]
+                    all_ctxs = [o.context for o in self.observations]
+                    X_all = self.encoder.transform(all_cfgs, all_ctxs)
+                    y_feas = np.array([1 if o.feasible else 0 for o in self.observations], dtype=np.int32)
+                    self._fit_step += 1
+                    self.feasibility.fit(X_all, y_feas, seed=self.seed + self._fit_step)
+                    self._feas_dirty = False
                 pool = self.space.sample(max(n * 16, 64), self._rng, exclude=excluded, validate=False)
                 if pool:
                     ctxs = [context] * len(pool) if context is not None else None
@@ -395,7 +400,7 @@ class Optimizer:
 
         pending_cfgs = [cfg for cfg, _ in self._pending.values()]
         pending_ctxs = [ctx for _, ctx in self._pending.values()]
-        X_feas, Y_feas = self._fit_models()
+        X_feas, Y_feas = self._fit_models(refit_feasibility=self._feas_dirty)
         fantasy_X_list: list[np.ndarray] = []
         fantasy_Y_list: list[np.ndarray] = []
 
