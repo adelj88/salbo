@@ -810,3 +810,31 @@ def test_mixed_encoder_unpacks_numeric_sequence_choice_param() -> None:
     assert np.allclose(X[1, :4], [32.0, 32.0, 2.0, 2.0])
 
 
+def test_ask_multi_context_does_not_broadcast_unseen_config_across_contexts() -> None:
+    """An untested config must be proposed on at most 1 context per ask_multi_context batch."""
+    pool = FinitePool([{"tile": t, "du": d} for t in (32, 64, 128, 256) for d in (16, 32, 64)])
+    contexts = [{"M": 512}, {"M": 1024}, {"M": 2048}, {"M": 4096}]
+    opt = Optimizer(
+        pool,
+        minimize=False,
+        encoder=MixedEncoder(pool, context_keys=["M"], log_context_keys=["M"]),
+        surrogate=RandomForestSurrogate(n_estimators=16),
+        n_init=4,
+        seed=0,
+    )
+    # Warm up with 4 feasible observations on tile=32..64 so tile=128..256 are completely unseen.
+    init_cfgs = [{"tile": 32, "du": 16}, {"tile": 64, "du": 16}, {"tile": 32, "du": 32}, {"tile": 64, "du": 32}]
+    opt.tell(init_cfgs, [50.0, 90.0, 55.0, 95.0], contexts=contexts)
+    seen_cfg_keys = {canonical_key(c) for c in init_cfgs}
+
+    pairs = opt.ask_multi_context(contexts, n=10)
+    unseen_counts: dict[tuple, int] = {}
+    for cfg, _ in pairs:
+        ck = canonical_key(cfg)
+        if ck not in seen_cfg_keys:
+            unseen_counts[ck] = unseen_counts.get(ck, 0) + 1
+    assert all(cnt == 1 for cnt in unseen_counts.values()), (
+        f"Unseen config was broadcast to multiple contexts in one batch: {unseen_counts}"
+    )
+
+

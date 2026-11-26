@@ -730,7 +730,7 @@ class Optimizer:
 
             if enumerated is not None:
                 rem = [c for c in enumerated if canonical_key(c) not in local_seen]
-                budget_new = max(0, candidates_per_context)
+                budget_new = max(len(rem), candidates_per_context) if len(rem) <= 1024 else max(0, candidates_per_context)
                 if len(rem) > budget_new:
                     sel = self._rng.choice(len(rem), size=budget_new, replace=False)
                     rem = [rem[int(i)] for i in sel]
@@ -805,9 +805,15 @@ class Optimizer:
         chosen: list[tuple[Config, dict[str, Any]]] = []
         chosen_keys: set[tuple[Any, ...]] = set()
         per_ctx_count: dict[tuple[Any, ...], int] = {}
+        unseen_cfg_chosen: set[tuple[Any, ...]] = set()
         for idx in order:
             cfg = all_cfgs[int(idx)]
             ctx = all_ctxs[int(idx)]
+            cfg_key = canonical_key(cfg)
+            # Never broadcast an untested/uncompiled config across multiple contexts in the same
+            # batch; evaluate it on 1 context first so spills or duds do not waste multiple slots.
+            if cfg_key not in cached_by_key and cfg_key in unseen_cfg_chosen:
+                continue
             ctx_key = canonical_key({}, ctx)
             if max_per_context is not None and per_ctx_count.get(ctx_key, 0) >= max_per_context:
                 continue
@@ -817,6 +823,8 @@ class Optimizer:
             if not self.space.is_valid(cfg):
                 continue
             chosen_keys.add(pair_key)
+            if cfg_key not in cached_by_key:
+                unseen_cfg_chosen.add(cfg_key)
             per_ctx_count[ctx_key] = per_ctx_count.get(ctx_key, 0) + 1
             chosen.append((cfg, ctx))
             self._mark_pending([cfg], ctx)
