@@ -1,0 +1,13 @@
+{
+  "params": {
+    "bm":      [32, 64, 128],
+    "bn":      [32, 64, 128],
+    "bk":      [8, 16, 32],
+    "tm":      [2, 4, 8],
+    "tn":      [2, 4, 8],
+    "lds_pad": {"type": "choice", "choices": [0, 1, 4]},
+    "unroll":  {"type": "choice", "choices": [0, 1]}
+  },
+  "context_keys": ["M", "N", "K"],
+  "log_context_keys": ["M", "N", "K"]
+}
