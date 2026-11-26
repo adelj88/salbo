@@ -801,35 +801,66 @@ class Optimizer:
             best_scalar=np.asarray(best_scalars, dtype=np.float64),
         )
 
+        # Reserve a small model-guided discovery slice (`n_discover`) for unseen configs so
+        # multi-context batches never stall at 0 new compiles when cached transfers dominate.
+        n_discover = 0
+        if self.batch.explore_frac > 0.0 and n >= 4:
+            n_discover = max(1, int(round(n * self.batch.explore_frac)))
+            n_discover = min(n_discover, n - 1)
+        n_joint = n - n_discover
+
         order = np.argsort(-scores)
         chosen: list[tuple[Config, dict[str, Any]]] = []
         chosen_keys: set[tuple[Any, ...]] = set()
         per_ctx_count: dict[tuple[Any, ...], int] = {}
         unseen_cfg_chosen: set[tuple[Any, ...]] = set()
-        for idx in order:
-            cfg = all_cfgs[int(idx)]
-            ctx = all_ctxs[int(idx)]
+
+        def _try_add(idx: int, *, require_unseen: bool = False) -> bool:
+            cfg = all_cfgs[idx]
+            ctx = all_ctxs[idx]
             cfg_key = canonical_key(cfg)
+            if require_unseen and cfg_key in cached_by_key:
+                return False
             # Never broadcast an untested/uncompiled config across multiple contexts in the same
             # batch; evaluate it on 1 context first so spills or duds do not waste multiple slots.
             if cfg_key not in cached_by_key and cfg_key in unseen_cfg_chosen:
-                continue
+                return False
             ctx_key = canonical_key({}, ctx)
             if max_per_context is not None and per_ctx_count.get(ctx_key, 0) >= max_per_context:
-                continue
+                return False
             pair_key = canonical_key(cfg, ctx)
             if pair_key in chosen_keys:
-                continue
+                return False
             if not self.space.is_valid(cfg):
-                continue
+                return False
             chosen_keys.add(pair_key)
             if cfg_key not in cached_by_key:
                 unseen_cfg_chosen.add(cfg_key)
             per_ctx_count[ctx_key] = per_ctx_count.get(ctx_key, 0) + 1
             chosen.append((cfg, ctx))
             self._mark_pending([cfg], ctx)
-            if len(chosen) >= n:
+            return True
+
+        # 1. Joint EI/cost slots (mixes cheap cached cross-shape transfers + high-EI new configs).
+        for idx in order:
+            _try_add(int(idx), require_unseen=False)
+            if len(chosen) >= n_joint:
                 break
+
+        # 2. Model-guided discovery slots (top-ranked unseen configs by EI/cost).
+        if len(chosen) < n:
+            for idx in order:
+                _try_add(int(idx), require_unseen=True)
+                if len(chosen) >= n:
+                    break
+
+        # 3. Top up from any remaining valid ranked pairs if unseen pool is exhausted.
+        if len(chosen) < n:
+            for idx in order:
+                _try_add(int(idx), require_unseen=False)
+                if len(chosen) >= n:
+                    break
+
         return chosen
 
     def _mark_pending(self, configs: Sequence[Config], context: dict[str, Any] | None) -> None:
