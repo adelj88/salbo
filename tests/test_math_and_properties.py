@@ -706,3 +706,107 @@ def test_tell_clears_pending_and_accepts_unasked_warm_seeds() -> None:
     assert canonical_key(asked[0]) not in opt._pending
     assert canonical_key(asked[1]) in opt._pending
 
+
+def test_thompson_batch_avoids_leaf_clone_collapse() -> None:
+    """Thompson batching must break RF-leaf ties by feature distance, not pool index order."""
+    # ExactSearch returns tied leaf candidates in lexicographic order (d1=0, d2=0, d3=0..7 first).
+    # Naive np.argmax tie-breaking therefore pins d1==0 across all 8 tied picks instead of spreading.
+    space = SearchSpace(
+        [
+            IntParam("active", [0, 1]),
+            IntParam("d1", [0, 1, 2, 3, 4, 5, 6, 7]),
+            IntParam("d2", [0, 1, 2, 3, 4, 5, 6, 7]),
+            IntParam("d3", [0, 1, 2, 3, 4, 5, 6, 7]),
+        ]
+    )
+    opt = Optimizer(
+        space,
+        minimize=True,
+        surrogate=RandomForestSurrogate(n_estimators=24, min_samples_leaf=1),
+        batch=BatchSelector(strategy="thompson"),
+        search=ExactSearch(),
+        n_init=4,
+        seed=42,
+    )
+    # Every active==0 point has identical score 1.0 -> every RF tree gives identical predictions
+    # across all 512 points with active==0 (pure tie).
+    seeds = [
+        ({"active": 0, "d1": 0, "d2": 0, "d3": 0}, 1.0),
+        ({"active": 0, "d1": 7, "d2": 7, "d3": 7}, 1.0),
+        ({"active": 1, "d1": 0, "d2": 0, "d3": 0}, 10.0),
+        ({"active": 1, "d1": 7, "d2": 7, "d3": 7}, 10.0),
+    ]
+    opt.tell([c for c, _ in seeds], [v for _, v in seeds])
+
+    batch = opt.ask(12)
+    assert len(batch) == 12
+    # Naive np.argmax pins d1 == 0 and d2 <= 1 for all 12 picks; farthest-point tie-breaking spreads.
+    assert len({c["d1"] for c in batch}) >= 4, f"Collapsed on d1: {[c['d1'] for c in batch]}"
+    assert len({c["d2"] for c in batch}) >= 4, f"Collapsed on d2: {[c['d2'] for c in batch]}"
+
+
+def test_thompson_batch_reserves_exploration_outside_single_basin() -> None:
+    """Large Thompson batches on SAEA spaces must reserve exploration outside the dominant elite basin."""
+    space = SearchSpace(
+        [
+            ChoiceParam("basin", list(range(12))),
+            IntParam("u", list(range(10))),
+            IntParam("v", list(range(10))),
+            IntParam("w", list(range(10))),
+        ]
+    )
+    opt = Optimizer(
+        space,
+        minimize=False,
+        surrogate=RandomForestSurrogate(n_estimators=32, min_samples_leaf=1),
+        batch=BatchSelector(strategy="thompson"),
+        search=AutoSearch(exact_threshold=4000, pop_size=128, n_gens=2, random_pool=32),
+        n_init=8,
+        seed=7,
+    )
+    # 12 observations strongly favoring basin 0 (so every RF tree ranks basin 0 far above others).
+    seeds = [
+        ({"basin": 0, "u": u, "v": v, "w": 0}, 200.0 + u)
+        for u in (0, 1, 2, 3)
+        for v in (0, 1)
+    ] + [
+        ({"basin": b, "u": 0, "v": 0, "w": 0}, 40.0)
+        for b in (1, 2, 3, 4)
+    ]
+    opt.tell([c for c, _ in seeds], [v for _, v in seeds])
+
+    batch = opt.ask(16)
+    assert len(batch) == 16
+    non_basin0 = [c for c in batch if c["basin"] != 0]
+    assert len(non_basin0) >= 2, f"Expected >=2 exploration slots outside basin 0, got {len(non_basin0)}"
+
+
+def test_mixed_encoder_unpacks_numeric_sequence_choice_param() -> None:
+    """Top-level ChoiceParam of uniform-length numeric sequences must unpack into numeric columns."""
+    space = SearchSpace(
+        [
+            ChoiceParam(
+                "shape_vec",
+                [
+                    [16, 16, 4, 2],
+                    [16, 16, 4, 4],
+                    [32, 32, 2, 2],
+                ],
+            ),
+            ChoiceParam("mixed_seq", [[1, "a"], [2, "b"]]),
+        ]
+    )
+    enc = MixedEncoder(space)
+    X = enc.transform(
+        [
+            {"shape_vec": [16, 16, 4, 2], "mixed_seq": [1, "a"]},
+            {"shape_vec": [32, 32, 2, 2], "mixed_seq": [2, "b"]},
+        ]
+    )
+    # 4 unpacked numeric columns for shape_vec + 2 one-hot columns for mixed_seq = 6 columns.
+    assert X.shape == (2, 6)
+    assert enc.feature_names[:4] == ["shape_vec[0]", "shape_vec[1]", "shape_vec[2]", "shape_vec[3]"]
+    assert np.allclose(X[0, :4], [16.0, 16.0, 4.0, 2.0])
+    assert np.allclose(X[1, :4], [32.0, 32.0, 2.0, 2.0])
+
+

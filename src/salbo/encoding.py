@@ -46,7 +46,22 @@ class MixedEncoder:
             elif isinstance(p, FloatParam):
                 self._specs.append((p.name, "log_num" if p.log else "num", None))
             elif isinstance(p, ChoiceParam):
-                self._specs.append((p.name, "onehot", [canonical_value(c) for c in p.choices]))
+                choices = list(p.choices)
+                if (
+                    choices
+                    and all(isinstance(v, (list, tuple)) for v in choices)
+                    and len({len(v) for v in choices}) == 1
+                    and len(choices[0]) > 0
+                    and all(
+                        isinstance(el, (int, float, np.number)) and not isinstance(el, bool)
+                        for v in choices
+                        for el in v
+                    )
+                ):
+                    for idx in range(len(choices[0])):
+                        self._specs.append((f"{p.name}[{idx}]", "seq_num", (p.name, idx)))
+                else:
+                    self._specs.append((p.name, "onehot", [canonical_value(c) for c in choices]))
             elif isinstance(p, CompoundParam):
                 self._add_compound_specs(p)
             else:
@@ -92,7 +107,7 @@ class MixedEncoder:
         """Human-readable names matching the exact columns produced by `transform()`."""
         names: list[str] = []
         for name, kind, meta in self._specs:
-            if kind in ("num", "log_num", "compound_bool", "compound_num", "compound_seq_num"):
+            if kind in ("num", "log_num", "seq_num", "compound_bool", "compound_num", "compound_seq_num"):
                 names.append(name)
             elif kind == "onehot":
                 for cat in meta:
@@ -114,6 +129,10 @@ class MixedEncoder:
             elif kind == "log_num":
                 val = float(config[name])
                 row.append(math.log2(max(val, 1e-12)))
+            elif kind == "seq_num":
+                p_name, idx = meta
+                seq = config.get(p_name)
+                row.append(0.0 if (seq is None or idx >= len(seq)) else float(seq[idx]))
             elif kind == "onehot":
                 ck = canonical_value(config.get(name))
                 for cat in meta:

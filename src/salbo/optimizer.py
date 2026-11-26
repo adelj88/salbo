@@ -593,11 +593,25 @@ class Optimizer:
         n_trees = trees.shape[0]
         n_comp = trees.shape[2]
 
+        # Reserve a small exploration slice (SMAC-style random immigrants, feasibility-weighted)
+        # so large batches always keep discovering unseen basins instead of collapsing on elites.
+        n_explore = 0
+        if self.batch.explore_frac > 0.0 and n >= 4:
+            n_explore = max(1, int(round(n * self.batch.explore_frac)))
+            n_explore = min(n_explore, n - 1)
+        n_exploit = n - n_explore
+
+        # Normalized feature coordinates for farthest-point tie-breaking across constant RF leaves.
+        span = np.ptp(X_pool, axis=0)
+        span = np.where(span > 1e-12, span, 1.0)
+        X_norm = (X_pool - np.min(X_pool, axis=0)) / span
+
         chosen_indices = [0]
         available = np.ones(len(pool), dtype=bool)
         available[0] = False
+        min_dist = np.linalg.norm(X_norm - X_norm[0], axis=1)
 
-        for slot in range(1, n):
+        for slot in range(1, n_exploit):
             if not np.any(available):
                 break
             t_idx = int(self._rng.integers(n_trees))
@@ -613,11 +627,48 @@ class Optimizer:
             shifted = raw_gain - np.min(raw_gain) + 1e-6
             utility = shifted * p_feas / costs
             utility[~available] = -np.inf
-            best_i = int(np.argmax(utility))
+
+            max_u = float(np.max(utility))
+            tied = np.where(available & (utility >= max_u - 1e-9 * max(1.0, abs(max_u))))[0]
+            if tied.size > 1:
+                best_i = int(tied[int(np.argmax(min_dist[tied]))])
+            else:
+                best_i = int(np.argmax(utility))
             available[best_i] = False
             chosen_indices.append(best_i)
+            dists = np.linalg.norm(X_norm - X_norm[best_i], axis=1)
+            min_dist = np.minimum(min_dist, dists)
 
-        return [pool[i] for i in chosen_indices]
+        picked = [pool[i] for i in chosen_indices]
+        if n_explore > 0:
+            used_keys = set(excluded) | {canonical_key(c) for c in picked}
+            explore_pool = self.space.sample(
+                max(n_explore * 16, 48),
+                self._rng,
+                exclude=used_keys,
+                validate=False,
+            )
+            if explore_pool:
+                e_ctxs = [context] * len(explore_pool) if context is not None else None
+                e_p_feas = self.feasibility.predict_proba(self.encoder.transform(explore_pool, e_ctxs))
+                probs = e_p_feas / np.sum(e_p_feas)
+                order = self._rng.choice(len(explore_pool), size=len(explore_pool), replace=False, p=probs)
+                for idx in order:
+                    cand = explore_pool[int(idx)]
+                    ck = canonical_key(cand)
+                    if ck not in used_keys and self.space.is_valid(cand):
+                        picked.append(cand)
+                        used_keys.add(ck)
+                        if len(picked) >= n:
+                            break
+            # Fall back to remaining Thompson pool if the space has few unseen points left.
+            while len(picked) < n and np.any(available):
+                rem = np.where(available)[0]
+                best_i = int(rem[int(np.argmax(min_dist[rem]))])
+                available[best_i] = False
+                picked.append(pool[best_i])
+
+        return picked
 
     def ask_multi_context(
         self,
