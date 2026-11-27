@@ -178,6 +178,10 @@ class MixedEncoder:
         if not configs:
             return np.empty((0, 0), dtype=np.float64)
         if contexts is not None:
+            if len(contexts) != len(configs):
+                raise ValueError(
+                    f"contexts length ({len(contexts)}) must match configs length ({len(configs)})"
+                )
             for c in contexts:
                 if c is not None:
                     self.ensure_context_keys(c)

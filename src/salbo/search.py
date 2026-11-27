@@ -35,9 +35,17 @@ def _select_top_valid(
     n_return: int,
     *,
     already_validated: bool = False,
+    rng: np.random.Generator | None = None,
 ) -> list[tuple[Config, float]]:
-    """Rank candidates by score descending and lazily validate until n_return valid ones are found."""
-    order = np.argsort(-scores)
+    """Rank candidates by score descending (breaking RF leaf ties randomly) and validate lazily."""
+    if rng is not None and len(scores) > 1:
+        # Round near-identical floating-point leaf ties (1e-12 relative) so equal RF leaves
+        # are sampled uniformly rather than always picking lexicographic index 0.
+        scale = max(1.0, float(np.max(np.abs(scores))))
+        quantized = np.round(scores / (1e-12 * scale))
+        order = np.lexsort((rng.random(len(scores)), -quantized))
+    else:
+        order = np.argsort(-scores)
     out: list[tuple[Config, float]] = []
     for idx in order:
         cfg = candidates[int(idx)]
@@ -68,7 +76,30 @@ class ExactSearch(CandidateSearch):
         if not unseen:
             return []
         scores = score_fn(unseen)
-        return _select_top_valid(unseen, scores, space, n_return)
+        return _select_top_valid(unseen, scores, space, n_return, rng=rng)
+
+
+def _select_diverse_elites(elites: Sequence[Config], max_count: int) -> list[Config]:
+    """Select up to `max_count` elites favoring distinct basins (>= 2 differing parameters)."""
+    if len(elites) <= 1 or max_count <= 1:
+        return list(elites[:max_count])
+    chosen: list[Config] = [elites[0]]
+    rest: list[Config] = []
+    for cand in elites[1:]:
+        if len(chosen) >= max_count:
+            break
+        if all(
+            sum(1 for k in cand if cand[k] != prev.get(k)) >= 2
+            for prev in chosen
+        ):
+            chosen.append(cand)
+        else:
+            rest.append(cand)
+    for cand in rest:
+        if len(chosen) >= max_count:
+            break
+        chosen.append(cand)
+    return chosen
 
 
 class SAEASearch(CandidateSearch):
@@ -129,8 +160,16 @@ class SAEASearch(CandidateSearch):
         pop: list[Config] = []
 
         n_elite_seeds = min(len(elites), max(1, int(self.pop_size * self.elite_seed_frac)))
-        for idx in range(n_elite_seeds):
-            base = elites[idx]
+        diverse_elites = _select_diverse_elites(elites, n_elite_seeds)
+
+        # SMAC3 local search: systematically expand 1-coordinate neighbors of top 3 diverse elites
+        # so single-knob improvements are always scored directly by the surrogate.
+        for base in diverse_elites[:3]:
+            for nb in space.local_neighbors(base, rng):
+                if self._add_unique(nb, space, seen, pop):
+                    archive.append(nb)
+
+        for base in diverse_elites:
             for _ in range(4):
                 mutated = space.mutate(base, rng, self.mut_rate)
                 if self._add_unique(mutated, space, seen, pop):
@@ -193,7 +232,7 @@ class SAEASearch(CandidateSearch):
             pop_scores = combined_scores[keep_idx]
 
         all_scores = np.concatenate(archive_scores_list)
-        return _select_top_valid(archive, all_scores, space, n_return)
+        return _select_top_valid(archive, all_scores, space, n_return, rng=rng)
 
     def _tournament(
         self,

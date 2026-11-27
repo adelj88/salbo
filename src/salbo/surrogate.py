@@ -46,6 +46,9 @@ class Observation:
     reason: str = ""
 
 
+DEFAULT_MAX_FEATURES: str = "sqrt"
+
+
 class RandomForestSurrogate:
     """SMAC-style Random Forest surrogate returning predictive mean, std, and tree draws.
 
@@ -59,7 +62,7 @@ class RandomForestSurrogate:
         *,
         n_estimators: int = 100,
         min_samples_leaf: int = 2,
-        max_features: str | float | int | None = "sqrt",
+        max_features: str | float | int | None = DEFAULT_MAX_FEATURES,
         log_transform: bool = True,
         per_output_threshold: int = 8,
         min_std: float = 1e-6,
@@ -185,7 +188,7 @@ class LaplaceFeasibility:
         *,
         n_estimators: int = 100,
         min_samples_leaf: int = 2,
-        max_features: str | float | int | None = "sqrt",
+        max_features: str | float | int | None = DEFAULT_MAX_FEATURES,
         prior: float = 1.0,
         n_jobs: int = 1,
     ) -> None:

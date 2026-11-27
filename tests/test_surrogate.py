@@ -1,0 +1,86 @@
+"""Module contract and failure-mode tests for `salbo.surrogate`."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from salbo import LaplaceFeasibility, RandomForestSurrogate
+
+
+def test_rf_surrogate_log_transform_roundtrip_and_feature_importance_separation() -> None:
+    rng = np.random.default_rng(42)
+    X = rng.uniform(0.0, 1.0, size=(120, 6))
+    # Positive heavy-tailed target driven almost exclusively by feature 0 and feature 1.
+    y = (np.exp(2.5 * (X[:, 0] - 0.5) ** 2 + 1.5 * X[:, 1]) + 0.01 * rng.normal(size=120))[:, None]
+
+    rf = RandomForestSurrogate(n_estimators=64, min_samples_leaf=2, log_transform=True)
+    rf.fit(X, y, seed=42)
+    mu, sigma = rf.predict(X)
+
+    assert mu.shape == y.shape and sigma.shape == y.shape
+    assert np.all(np.isfinite(mu)) and np.all(sigma >= 0.0)
+    corr = float(np.corrcoef(mu[:, 0], y[:, 0])[0, 1])
+    assert corr > 0.92
+
+    imp_pairs = dict(rf.feature_importances())
+    assert len(imp_pairs) == 6
+    assert np.isclose(sum(imp_pairs.values()), 1.0, atol=1e-6)
+    # Signal features (f0, f1) must dominate pure-noise features (f2..f5).
+    signal = [imp_pairs["f0"], imp_pairs["f1"]]
+    noise = [imp_pairs[f"f{i}"] for i in range(2, 6)]
+    assert sum(signal) > 0.70
+    assert max(noise) < min(signal)
+
+
+def test_rf_surrogate_uncertainty_calibration_and_degenerate_inputs() -> None:
+    rng = np.random.default_rng(5)
+    X_near = np.linspace(0.0, 0.35, 30)[:, None]
+    X_far = np.linspace(0.75, 1.0, 30)[:, None]
+    X = np.vstack([X_near, X_far])
+    y = np.vstack([np.full((30, 1), 1.0), np.full((30, 1), 5.0)])
+
+    rf = RandomForestSurrogate(n_estimators=64, min_samples_leaf=1, log_transform=False)
+    rf.fit(X, y, seed=5)
+    _, s_in = rf.predict(np.array([[0.1], [0.9]]))
+    _, s_gap = rf.predict(np.array([[0.55]]))
+    assert float(s_gap[0, 0]) > float(np.mean(s_in))
+
+    # Constant targets and negative targets with log_transform=True must remain finite.
+    rf_const = RandomForestSurrogate(n_estimators=16, log_transform=True)
+    rf_const.fit(rng.uniform(size=(6, 3)), np.full((6, 1), 2.5), seed=1)
+    mu_c, sig_c = rf_const.predict(rng.uniform(size=(4, 3)))
+    assert np.allclose(mu_c, 2.5, atol=1e-6)
+    assert np.all(sig_c >= 0.0) and np.all(np.isfinite(sig_c))
+
+    rf_neg = RandomForestSurrogate(n_estimators=16, log_transform=True)
+    rf_neg.fit(rng.uniform(size=(10, 2)), np.linspace(-5.0, 5.0, 10)[:, None], seed=2)
+    mu_n, sig_n = rf_neg.predict(rng.uniform(size=(5, 2)))
+    assert np.all(np.isfinite(mu_n)) and np.all(np.isfinite(sig_n))
+
+
+def test_laplace_feasibility_bounds_calibration_and_single_class_fallback() -> None:
+    rng = np.random.default_rng(13)
+    X = rng.uniform(0.0, 1.0, size=(80, 3))
+    feasible = (X[:, 0] + X[:, 1] < 1.1).astype(bool)
+
+    lf = LaplaceFeasibility(n_estimators=48, prior=1.0)
+    lf.fit(X, feasible, seed=13)
+
+    X_safe = np.array([[0.1, 0.1, 0.5], [0.2, 0.2, 0.8]])
+    X_cliff = np.array([[0.9, 0.9, 0.5], [0.85, 0.85, 0.2]])
+    p_safe = lf.predict_proba(X_safe)
+    p_cliff = lf.predict_proba(X_cliff)
+
+    # Laplace smoothing strictly keeps active probabilities inside (0, 1) — never hard 0 or 1.
+    assert np.all((p_safe > 0.0) & (p_safe < 1.0))
+    assert np.all((p_cliff > 0.0) & (p_cliff < 1.0))
+    assert float(np.mean(p_safe)) > 0.80
+    assert float(np.mean(p_cliff)) < 0.25
+
+    # Single-class (all feasible or all infeasible) and unfitted states remain neutral (1.0)
+    # so exploration is never locked out before both classes are observed.
+    for flag in (True, False):
+        lf_edge = LaplaceFeasibility(n_estimators=16, prior=1.0)
+        lf_edge.fit(X[:10], np.full(10, flag, dtype=bool), seed=1)
+        assert np.allclose(lf_edge.predict_proba(X[10:15]), 1.0)
+    assert np.allclose(LaplaceFeasibility().predict_proba(X[:3]), 1.0)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import product
 import math
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -168,12 +168,69 @@ class FloatParam(Parameter):
         return self.values
 
 
+def _build_numeric_vector_neighbors(choices: tuple[Any, ...]) -> tuple[tuple[int, ...], ...] | None:
+    """Precompute 1-coordinate / nearest-L1 neighbors when choices are equal-length numeric vectors."""
+    n = len(choices)
+    if n <= 2:
+        return None
+    if not all(isinstance(v, (list, tuple)) for v in choices):
+        return None
+    length = len(choices[0])
+    if length == 0 or any(len(v) != length for v in choices):
+        return None
+    if not all(
+        isinstance(el, (int, float, np.number)) and not isinstance(el, bool)
+        for v in choices
+        for el in v
+    ):
+        return None
+
+    arr = np.asarray(choices, dtype=np.float64)
+    # Normalize each varying coordinate so L1 distance treats all axes comparably.
+    span = np.ptp(arr, axis=0)
+    varying = span > 1e-12
+    if not np.any(varying):
+        return None
+    norm = (arr[:, varying] - np.min(arr[:, varying], axis=0)) / span[varying]
+    raw_var = arr[:, varying]
+
+    neighbors: list[tuple[int, ...]] = []
+    for i in range(n):
+        diff_mask = np.abs(raw_var - raw_var[i]) > 1e-12
+        hamming = np.sum(diff_mask, axis=1)
+        l1 = np.sum(np.abs(norm - norm[i]), axis=1)
+        # Prefer choices differing in exactly 1 varying coordinate; keep the closest on each axis.
+        one_coord = np.where(hamming == 1)[0]
+        if one_coord.size > 0:
+            picked: set[int] = set()
+            for col in range(raw_var.shape[1]):
+                axis_idx = one_coord[diff_mask[one_coord, col]]
+                if axis_idx.size == 0:
+                    continue
+                deltas = raw_var[axis_idx, col] - raw_var[i, col]
+                neg = axis_idx[deltas < 0]
+                pos = axis_idx[deltas > 0]
+                if neg.size > 0:
+                    picked.add(int(neg[int(np.argmax(raw_var[neg, col]))]))
+                if pos.size > 0:
+                    picked.add(int(pos[int(np.argmin(raw_var[pos, col]))]))
+            if picked:
+                neighbors.append(tuple(sorted(picked)))
+                continue
+        # Fallback when no 1-coordinate neighbors exist: up to 4 nearest by normalized L1.
+        order = np.argsort(l1)
+        nearest = [int(j) for j in order if int(j) != i][:4]
+        neighbors.append(tuple(nearest))
+    return tuple(neighbors)
+
+
 @dataclass(frozen=True)
 class ChoiceParam(Parameter):
-    """Unordered categorical parameter (strings, bools, enums, etc.)."""
+    """Categorical or structured-vector discrete parameter (strings, bools, numeric tuples, etc.)."""
 
     name: str
     choices: tuple[Any, ...]
+    _neighbors: tuple[tuple[int, ...], ...] | None = field(default=None, repr=False, compare=False)
 
     def __init__(self, name: str, choices: Sequence[Any]) -> None:
         resolved = tuple(choices)
@@ -181,14 +238,28 @@ class ChoiceParam(Parameter):
             raise ValueError(f"ChoiceParam '{name}' has no choices")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "choices", resolved)
+        object.__setattr__(self, "_neighbors", _build_numeric_vector_neighbors(resolved))
 
     def sample(self, rng: np.random.Generator) -> Any:
         return self.choices[int(rng.integers(len(self.choices)))]
+
+    def neighbor_values(self, value: Any) -> list[Any] | None:
+        """Return immediate coordinate neighbors when choices are numeric vectors, else None."""
+        if self._neighbors is None:
+            return None
+        try:
+            idx = self.choices.index(value)
+        except ValueError:
+            return None
+        return [self.choices[j] for j in self._neighbors[idx]]
 
     def mutate(self, value: Any, rng: np.random.Generator) -> Any:
         if len(self.choices) == 1:
             return self.choices[0]
         idx = self.choices.index(value)
+        if self._neighbors is not None and self._neighbors[idx] and rng.random() < 0.6:
+            nbs = self._neighbors[idx]
+            return self.choices[nbs[int(rng.integers(len(nbs)))]]
         choices = [i for i in range(len(self.choices)) if i != idx]
         return self.choices[choices[int(rng.integers(len(choices)))]]
 
@@ -332,12 +403,22 @@ class SearchSpace:
         return total
 
     def passes_pre_filter(self, config: Config) -> bool:
-        return True if self.pre_filter is None else bool(self.pre_filter(config))
+        if self.pre_filter is None:
+            return True
+        try:
+            return bool(self.pre_filter(config))
+        except Exception:
+            return False
 
     def is_valid(self, config: Config) -> bool:
         if not self.passes_pre_filter(config):
             return False
-        return True if self.validator is None else bool(self.validator(config))
+        if self.validator is None:
+            return True
+        try:
+            return bool(self.validator(config))
+        except Exception:
+            return False
 
     def enumerate(self, max_size: int | None = None) -> list[Config] | None:
         """Enumerate all pre-filtered configs if cardinality <= max_size, else return None."""
@@ -386,6 +467,145 @@ class SearchSpace:
             seen.add(key)
             out.append(cfg)
         return out
+
+    def _stratified_block(self, block_n: int, rng: np.random.Generator) -> list[Config]:
+        """Generate `block_n` rows with exact marginal stratification |count_j - block_n/k| <= 1."""
+        columns: dict[str, list[Any]] = {}
+        for p in self.params:
+            dvals = p.discrete_values()
+            if dvals is not None:
+                k = len(dvals)
+                col: list[Any] = []
+                full_reps, rem = divmod(block_n, k)
+                for _ in range(full_reps):
+                    for idx in rng.permutation(k):
+                        val = dvals[int(idx)]
+                        col.append(dict(val) if isinstance(val, dict) else val)
+                if rem > 0:
+                    for idx in rng.permutation(k)[:rem]:
+                        val = dvals[int(idx)]
+                        col.append(dict(val) if isinstance(val, dict) else val)
+                rng.shuffle(col)
+                columns[p.name] = col
+            elif isinstance(p, IntParam) and p.low is not None and p.high is not None:
+                edges = np.linspace(0.0, 1.0, block_n + 1)
+                u = edges[:-1] + rng.random(block_n) * (1.0 / block_n)
+                rng.shuffle(u)
+                if p.log and p.low > 0:
+                    vals_f = np.exp(
+                        math.log(p.low) + u * (math.log(p.high) - math.log(p.low))
+                    )
+                    col = [int(np.clip(round(v), p.low, p.high)) for v in vals_f]
+                else:
+                    col = [
+                        int(np.clip(round(p.low + ui * (p.high - p.low)), p.low, p.high))
+                        for ui in u
+                    ]
+                columns[p.name] = col
+            elif isinstance(p, FloatParam) and p.low is not None and p.high is not None:
+                edges = np.linspace(0.0, 1.0, block_n + 1)
+                u = edges[:-1] + rng.random(block_n) * (1.0 / block_n)
+                rng.shuffle(u)
+                if p.log and p.low > 0:
+                    col = [
+                        float(math.exp(math.log(p.low) + ui * (math.log(p.high) - math.log(p.low))))
+                        for ui in u
+                    ]
+                else:
+                    col = [float(p.low + ui * (p.high - p.low)) for ui in u]
+                columns[p.name] = col
+            else:
+                columns[p.name] = [p.sample(rng) for _ in range(block_n)]
+
+        return [{p.name: columns[p.name][row_idx] for p in self.params} for row_idx in range(block_n)]
+
+    def sample_stratified(
+        self,
+        n: int,
+        rng: np.random.Generator,
+        *,
+        exclude: set[tuple[Any, ...]] | None = None,
+        validate: bool = True,
+    ) -> list[Config]:
+        """Draw up to n space-filling (Latin-Hypercube / stratified) distinct valid configs."""
+        if n <= 0:
+            return []
+        seen = set(exclude) if exclude is not None else set()
+        # Keep the primary n-row stratified block intact before touching overflow rows so
+        # unconstrained spaces satisfy exact discrepancy |count_j - n/k| <= 1 on every column.
+        rows = self._stratified_block(n, rng) + self._stratified_block(max(n, 8), rng)
+        out: list[Config] = []
+        for cfg in rows:
+            if len(out) >= n:
+                break
+            key = canonical_key(cfg)
+            if key in seen or not self.passes_pre_filter(cfg):
+                continue
+            if validate and not self.is_valid(cfg):
+                continue
+            seen.add(key)
+            out.append(cfg)
+
+        if len(out) < n:
+            out.extend(self.sample(n - len(out), rng, exclude=seen, validate=validate))
+        return out
+
+    def local_neighbors(
+        self,
+        config: Config,
+        rng: np.random.Generator,
+        *,
+        max_per_param: int = 8,
+    ) -> list[Config]:
+        """Return valid 1-coordinate neighbors of `config` (SMAC3 local search operator)."""
+        neighbors: list[Config] = []
+        for p in self.params:
+            cur_val = config[p.name]
+            dvals = p.discrete_values()
+            alts: list[Any] = []
+            if dvals is not None:
+                cur_key = canonical_value(cur_val)
+                nbs = p.neighbor_values(cur_val) if isinstance(p, ChoiceParam) else None
+                if nbs is not None:
+                    others = [v for v in nbs if canonical_value(v) != cur_key]
+                else:
+                    others = [v for v in dvals if canonical_value(v) != cur_key]
+                if len(others) > max_per_param:
+                    pick_idx = rng.choice(len(others), size=max_per_param, replace=False)
+                    others = [others[int(i)] for i in pick_idx]
+                alts = [dict(v) if isinstance(v, dict) else v for v in others]
+            elif isinstance(p, IntParam) and p.low is not None and p.high is not None:
+                step = max(1, int(round(0.1 * (p.high - p.low))))
+                cands = {
+                    int(np.clip(int(cur_val) + delta, p.low, p.high))
+                    for delta in (-step, -1, 1, step)
+                }
+                cands.discard(int(cur_val))
+                alts = sorted(cands)
+            elif isinstance(p, FloatParam) and p.low is not None and p.high is not None:
+                if p.log and p.low > 0:
+                    lo, hi = math.log(p.low), math.log(p.high)
+                    cur_l = math.log(float(cur_val))
+                    step = 0.1 * (hi - lo)
+                    alts = [
+                        float(math.exp(np.clip(cur_l + d, lo, hi)))
+                        for d in (-step, step)
+                    ]
+                else:
+                    step = 0.1 * (p.high - p.low)
+                    alts = [
+                        float(np.clip(float(cur_val) + d, p.low, p.high))
+                        for d in (-step, step)
+                    ]
+            for alt in alts:
+                nb = {
+                    k: (dict(v) if isinstance(v, dict) else v)
+                    for k, v in config.items()
+                }
+                nb[p.name] = alt
+                if self.passes_pre_filter(nb):
+                    neighbors.append(nb)
+        return neighbors
 
     def crossover(self, a: Config, b: Config, rng: np.random.Generator) -> Config:
         """Uniform crossover across parameters."""
@@ -460,6 +680,12 @@ class FinitePool(SearchSpace):
                 seen.add(ck)
                 deduped.append(c)
         self._pool: list[Config] = deduped
+        self._pool_keys: set[tuple[Any, ...]] = seen
+
+    def passes_pre_filter(self, config: Config) -> bool:
+        if hasattr(self, "_pool_keys") and canonical_key(config) not in self._pool_keys:
+            return False
+        return super().passes_pre_filter(config)
 
     def total_cardinality(self) -> int:
         return len(self._pool)
@@ -471,6 +697,62 @@ class FinitePool(SearchSpace):
 
     def sample_raw(self, rng: np.random.Generator) -> Config:
         return dict(self._pool[int(rng.integers(len(self._pool)))])
+
+    def sample_stratified(
+        self,
+        n: int,
+        rng: np.random.Generator,
+        *,
+        exclude: set[tuple[Any, ...]] | None = None,
+        validate: bool = True,
+    ) -> list[Config]:
+        """Draw up to n configs from the finite pool maximizing marginal level coverage."""
+        if n <= 0:
+            return []
+        seen = set(exclude) if exclude is not None else set()
+        # Evaluate marginal coverage over a shuffled candidate window to stay O(n * window) fast.
+        window = min(len(self._pool), max(n * 32, 512))
+        perm = rng.permutation(len(self._pool))
+        cands: list[Config] = []
+        for idx in perm:
+            if len(cands) >= window:
+                break
+            cfg = self._pool[int(idx)]
+            ck = canonical_key(cfg)
+            if ck in seen:
+                continue
+            if validate and not self.is_valid(cfg):
+                continue
+            cands.append(cfg)
+        if not cands:
+            return []
+        if len(cands) <= n:
+            return [dict(c) for c in cands]
+
+        names = self.names
+        counts: list[dict[Any, int]] = [{} for _ in names]
+        cand_vals = [[canonical_value(c[name]) for name in names] for c in cands]
+        used = [False] * len(cands)
+        out: list[Config] = []
+
+        for _ in range(n):
+            best_i = -1
+            best_score = -1.0
+            for i, vals in enumerate(cand_vals):
+                if used[i]:
+                    continue
+                # Score favors covering least-seen values across all parameter dimensions.
+                score = sum(1.0 / (1.0 + counts[j].get(v, 0)) for j, v in enumerate(vals))
+                if score > best_score:
+                    best_score = score
+                    best_i = i
+            if best_i < 0:
+                break
+            used[best_i] = True
+            for j, v in enumerate(cand_vals[best_i]):
+                counts[j][v] = counts[j].get(v, 0) + 1
+            out.append(dict(cands[best_i]))
+        return out
 
     def sample(
         self,

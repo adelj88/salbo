@@ -30,11 +30,20 @@ def gaussian_ei(mean: np.ndarray, std: np.ndarray, best: np.ndarray, xi: float) 
 
 
 class ExpectedImprovement:
-    """Standard Expected Improvement (minimizing internal loss) with optional EIpu cost weighting."""
+    """Standard Expected Improvement (minimizing internal loss) with optional cost-cooled EIpu."""
 
-    def __init__(self, *, xi: float = 0.01, cost_fn: CostFn | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        xi: float = 0.01,
+        cost_fn: CostFn | None = None,
+        cost_exponent: float = 1.0,
+    ) -> None:
+        if float(cost_exponent) < 0.0:
+            raise ValueError(f"cost_exponent must be >= 0.0, got {cost_exponent!r}")
         self.xi = float(xi)
         self.cost_fn = cost_fn
+        self.cost_exponent = float(cost_exponent)
 
     def score(
         self,
@@ -62,10 +71,12 @@ class ExpectedImprovement:
         configs: Sequence[Config] | None,
         contexts: Sequence[dict[str, Any] | None] | None,
     ) -> np.ndarray:
-        if self.cost_fn is None or configs is None:
+        if self.cost_fn is None or configs is None or self.cost_exponent == 0.0:
             return values
-        costs = np.asarray(self.cost_fn(configs, contexts), dtype=np.float64)
-        return values / np.maximum(costs, 1e-12)
+        costs = np.maximum(np.asarray(self.cost_fn(configs, contexts), dtype=np.float64), 1e-12)
+        if self.cost_exponent == 1.0:
+            return values / costs
+        return values / np.power(costs, self.cost_exponent)
 
 
 class PortfolioEI(ExpectedImprovement):
@@ -84,10 +95,11 @@ class PortfolioEI(ExpectedImprovement):
         xi: float = 0.01,
         mode: Literal["max", "mean", "min"] = "max",
         cost_fn: CostFn | None = None,
+        cost_exponent: float = 1.0,
     ) -> None:
         if mode not in ("max", "mean", "min"):
             raise ValueError(f"PortfolioEI mode must be 'max', 'mean', or 'min', got {mode!r}")
-        super().__init__(xi=xi, cost_fn=cost_fn)
+        super().__init__(xi=xi, cost_fn=cost_fn, cost_exponent=cost_exponent)
         self.mode = mode
 
     def score(

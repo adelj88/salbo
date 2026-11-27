@@ -69,6 +69,8 @@ class Optimizer:
         self._seen: set[tuple[Any, ...]] = set()
         self._pending: dict[tuple[Any, ...], tuple[Config, dict[str, Any] | None]] = {}
         self._n_outputs: int | None = None
+        self._n_warm_start_total: int = 0
+        self._n_warm_start_feasible: int = 0
 
         if self.store is not None:
             self._load_store()
@@ -91,12 +93,15 @@ class Optimizer:
         context: dict[str, Any] | None,
         *,
         persist: bool,
+        warm_start: bool = False,
     ) -> None:
         key = canonical_key(config, context)
         self._pending.pop(key, None)
         self._seen.add(key)
         self._dirty = True
         self._feas_dirty = True
+        if warm_start:
+            self._n_warm_start_total += 1
 
         if context is not None:
             self.encoder.ensure_context_keys(context)
@@ -132,6 +137,8 @@ class Optimizer:
             loss=loss,
         )
         self.observations.append(obs)
+        if warm_start:
+            self._n_warm_start_feasible += 1
         if persist and self.store is not None:
             saved = float(raw[0]) if raw.size == 1 else raw.tolist()
             self.store.append(config, saved, context=context, feasible=True)
@@ -142,15 +149,20 @@ class Optimizer:
         outcomes: Sequence[Any],
         *,
         contexts: Sequence[dict[str, Any] | None] | None = None,
+        warm_start: bool = False,
     ) -> None:
-        """Record one or more evaluated (config, outcome) pairs."""
+        """Record one or more evaluated (config, outcome) pairs.
+
+        Pass `warm_start=True` for external prior seeds (e.g. winners carried over from another
+        shape) so they inform the surrogate without consuming `n_init` fresh exploration slots.
+        """
         if len(configs) != len(outcomes):
             raise ValueError("configs and outcomes must have equal length")
         if contexts is not None and len(contexts) != len(configs):
             raise ValueError("contexts must match configs length")
         for idx, (cfg, out) in enumerate(zip(configs, outcomes)):
             ctx = None if contexts is None else contexts[idx]
-            self._record_one(cfg, out, ctx, persist=True)
+            self._record_one(cfg, out, ctx, persist=True, warm_start=warm_start)
 
     @property
     def feasible_observations(self) -> list[Observation]:
@@ -187,18 +199,52 @@ class Optimizer:
         feas = self.feasible_observations
         if not feas:
             return []
-        best_loss = self._incumbent_loss(context)
         mode = getattr(self.acquisition, "mode", "mean")
-        scores: list[float] = []
-        for o in feas:
-            assert o.loss is not None
-            gaps = o.loss - best_loss
+
+        def _gap_scalar(gaps: np.ndarray) -> float:
             if mode == "max":
-                scores.append(float(np.min(gaps)))
-            elif mode == "min":
-                scores.append(float(np.max(gaps)))
-            else:
-                scores.append(float(np.mean(gaps)))
+                return float(np.min(gaps))
+            if mode == "min":
+                return float(np.max(gaps))
+            return float(np.mean(gaps))
+
+        if context is not None:
+            target_ck = canonical_key({}, context)
+            matching = [
+                o for o in feas if o.context is not None and canonical_key({}, o.context) == target_ck
+            ]
+            if matching:
+                best_loss = np.min(np.stack([o.loss for o in matching], axis=0), axis=0)  # type: ignore[arg-type]
+                scores = [_gap_scalar(o.loss - best_loss) for o in matching]  # type: ignore[operator]
+                order = np.argsort(scores)
+                return [matching[int(i)].config for i in order]
+
+        # When ranking globally across multiple contexts, normalize each observation relative to
+        # its own context's incumbent so heterogeneous context scales (e.g. 3000 vs 1500 GFLOPS)
+        # do not bias global elites toward easy contexts.
+        has_contexts = any(o.context is not None for o in feas)
+        if has_contexts:
+            ctx_losses: dict[tuple[Any, ...], list[np.ndarray]] = {}
+            for o in feas:
+                assert o.loss is not None
+                ck = canonical_key({}, o.context) if o.context is not None else ()
+                ctx_losses.setdefault(ck, []).append(o.loss)
+            ctx_best = {ck: np.min(np.stack(ls, axis=0), axis=0) for ck, ls in ctx_losses.items()}
+
+            best_gap_by_cfg: dict[tuple[Any, ...], tuple[float, Config]] = {}
+            for o in feas:
+                assert o.loss is not None
+                ck = canonical_key({}, o.context) if o.context is not None else ()
+                gap = _gap_scalar(o.loss - ctx_best[ck])
+                cfg_k = canonical_key(o.config)
+                prev = best_gap_by_cfg.get(cfg_k)
+                if prev is None or gap < prev[0]:
+                    best_gap_by_cfg[cfg_k] = (gap, o.config)
+            ranked = sorted(best_gap_by_cfg.values(), key=lambda kv: kv[0])
+            return [cfg for _, cfg in ranked]
+
+        best_loss = self._incumbent_loss(None)
+        scores = [_gap_scalar(o.loss - best_loss) for o in feas]  # type: ignore[operator]
         order = np.argsort(scores)
         return [feas[int(i)].config for i in order]
 
@@ -348,9 +394,10 @@ class Optimizer:
 
     def _model_ready(self) -> bool:
         n_feas = len(self.feasible_observations)
-        n_total = len(self.observations)
+        fresh_feas = n_feas - self._n_warm_start_feasible
+        fresh_total = len(self.observations) - self._n_warm_start_total
         return n_feas >= self.min_feasible_for_model and (
-            n_feas >= self.n_init or n_total >= 2 * self.n_init
+            fresh_feas >= self.n_init or fresh_total >= 2 * self.n_init
         )
 
     def ask(
@@ -379,7 +426,9 @@ class Optimizer:
                     self._fit_step += 1
                     self.feasibility.fit(X_all, y_feas, seed=self.seed + self._fit_step)
                     self._feas_dirty = False
-                pool = self.space.sample(max(n * 16, 64), self._rng, exclude=excluded, validate=False)
+                pool = self.space.sample_stratified(
+                    max(n * 8, 64), self._rng, exclude=excluded, validate=False
+                )
                 if pool:
                     ctxs = [context] * len(pool) if context is not None else None
                     p_feas = self.feasibility.predict_proba(self.encoder.transform(pool, ctxs))
@@ -394,7 +443,7 @@ class Optimizer:
                                 break
                     self._mark_pending(picked, context)
                     return picked
-            picked = self.space.sample(n, self._rng, exclude=excluded, validate=True)
+            picked = self.space.sample_stratified(n, self._rng, exclude=excluded, validate=True)
             self._mark_pending(picked, context)
             return picked
 
@@ -509,7 +558,16 @@ class Optimizer:
         picked: list[Config] = []
         local_excluded = set(excluded)
         worst_y = np.max(Y_feas, axis=0, keepdims=True)
-        for slot in range(n):
+        # SMAC3 interleaved RandomDesign: reserve a small feasibility-weighted exploration slice
+        # in multi-slot batches (e.g. 1/8 when explore_frac=0.125) to guarantee basin escape.
+        n_explore = (
+            min(n - 1, int(round(n * self.batch.explore_frac)))
+            if n >= 4 and self.batch.explore_frac > 0.0
+            else 0
+        )
+        n_eic = n - n_explore
+
+        for slot in range(n_eic):
             one = self._propose_one(
                 excluded=local_excluded,
                 elites=elites,
@@ -522,7 +580,7 @@ class Optimizer:
             cfg = one[0]
             picked.append(cfg)
             local_excluded.add(canonical_key(cfg))
-            if slot + 1 < n:
+            if slot + 1 < n_eic:
                 ctxs = [context] if context is not None else None
                 X_new = self.encoder.transform([cfg], ctxs)
                 if self.batch.liar == "worst":
@@ -536,6 +594,27 @@ class Optimizer:
                     np.vstack(fantasy_Y_list),
                     refit_feasibility=False,
                 )
+
+        if n_explore > 0 and len(picked) < n:
+            need = n - len(picked)
+            raw_pool = self.space.sample_stratified(
+                max(need * 16, 48), self._rng, exclude=local_excluded, validate=False
+            )
+            if raw_pool:
+                ctxs = [context] * len(raw_pool) if context is not None else None
+                p_feas = np.maximum(
+                    self.feasibility.predict_proba(self.encoder.transform(raw_pool, ctxs)),
+                    1e-6,
+                )
+                probs = p_feas / np.sum(p_feas)
+                order = self._rng.choice(len(raw_pool), size=len(raw_pool), replace=False, p=probs)
+                for i in order:
+                    cfg = raw_pool[int(i)]
+                    if self.space.is_valid(cfg):
+                        picked.append(cfg)
+                        local_excluded.add(canonical_key(cfg))
+                        if len(picked) >= n:
+                            break
         return picked
 
     def _ask_thompson(
@@ -642,7 +721,7 @@ class Optimizer:
         picked = [pool[i] for i in chosen_indices]
         if n_explore > 0:
             used_keys = set(excluded) | {canonical_key(c) for c in picked}
-            explore_pool = self.space.sample(
+            explore_pool = self.space.sample_stratified(
                 max(n_explore * 16, 48),
                 self._rng,
                 exclude=used_keys,
@@ -650,7 +729,10 @@ class Optimizer:
             )
             if explore_pool:
                 e_ctxs = [context] * len(explore_pool) if context is not None else None
-                e_p_feas = self.feasibility.predict_proba(self.encoder.transform(explore_pool, e_ctxs))
+                e_p_feas = np.maximum(
+                    self.feasibility.predict_proba(self.encoder.transform(explore_pool, e_ctxs)),
+                    1e-6,
+                )
                 probs = e_p_feas / np.sum(e_p_feas)
                 order = self._rng.choice(len(explore_pool), size=len(explore_pool), replace=False, p=probs)
                 for idx in order:
@@ -670,6 +752,22 @@ class Optimizer:
 
         return picked
 
+    def _multi_context_model_ready(self, n_contexts: int) -> bool:
+        """Gate surrogate fitting on both pair observations and unique config diversity."""
+        if not self._model_ready():
+            return False
+        if n_contexts < 2:
+            return True
+        # Shared-anchor warmup evaluates each anchor across multiple contexts; require enough
+        # distinct configs before trusting the surrogate + feasibility forest so an unlucky
+        # first round of 3-4 anchors cannot lock out entire tile/parameter regimes.
+        min_unique_feas = max(self.min_feasible_for_model, min(self.n_init, 12))
+        unique_feas = {canonical_key(o.config) for o in self.feasible_observations}
+        if len(unique_feas) >= min_unique_feas:
+            return True
+        unique_total = {canonical_key(o.config) for o in self.observations}
+        return len(unique_total) >= 2 * min_unique_feas
+
     def ask_multi_context(
         self,
         contexts: Sequence[dict[str, Any]],
@@ -688,16 +786,72 @@ class Optimizer:
         for ctx in contexts:
             self.encoder.ensure_context_keys(ctx)
 
-        if not self._model_ready():
+        if not self._multi_context_model_ready(len(contexts)):
             out: list[tuple[Config, dict[str, Any]]] = []
-            ctx_order = self._rng.permutation(len(contexts))
-            for idx in range(n):
-                ctx = contexts[int(ctx_order[idx % len(contexts)])]
+            ctx_order = [contexts[int(i)] for i in self._rng.permutation(len(contexts))]
+            ctx_cursor = 0
+            # Never broadcast an unverified config across multiple contexts during warmup (a single
+            # spill or compile failure would waste multiple slots). Instead:
+            # 1. Reuse already-verified feasible configs on new contexts (shared-anchor deconfounding
+            #    with zero wasted spill retries, up to half the batch when feasible anchors exist).
+            # 2. Fill the rest with distinct stratified fresh configs (1 context each) so Round 1
+            #    achieves maximum unique-config diversity across all parameter regimes.
+            feasible_anchors: list[Config] = []
+            seen_feas: set[tuple[Any, ...]] = set()
+            for o in self.feasible_observations:
+                ck = canonical_key(o.config)
+                if ck not in seen_feas:
+                    seen_feas.add(ck)
+                    feasible_anchors.append(o.config)
+            if len(contexts) >= 2 and feasible_anchors and n >= 4:
+                n_anchor_slots = min(n // 2, len(feasible_anchors))
+                perm = self._rng.permutation(len(feasible_anchors))
+                for idx_a in perm:
+                    if len(out) >= n_anchor_slots:
+                        break
+                    anchor = feasible_anchors[int(idx_a)]
+                    for _ in range(len(ctx_order)):
+                        ctx = ctx_order[ctx_cursor % len(ctx_order)]
+                        ctx_cursor += 1
+                        if canonical_key(anchor) in self._excluded_for_context(ctx):
+                            continue
+                        out.append((anchor, ctx))
+                        self._mark_pending([anchor], ctx)
+                        break
+
+            # Cap fresh unverified compiles in Round 1 (e.g. 16) so initial compilation stays
+            # fast while still giving broad stratified coverage across all parameter regimes.
+            target_n = min(n, 16) if (len(contexts) >= 2 and not feasible_anchors) else n
+            need_fresh = target_n - len(out)
+            if need_fresh > 0:
+                existing_cfgs = {canonical_key(o.config) for o in self.observations}
+                existing_cfgs |= {canonical_key(c) for c, _ in out}
+                fresh_cfgs = self.space.sample_stratified(
+                    need_fresh, self._rng, exclude=existing_cfgs, validate=True
+                )
+                for cand in fresh_cfgs:
+                    if len(out) >= target_n:
+                        break
+                    for _ in range(len(ctx_order)):
+                        ctx = ctx_order[ctx_cursor % len(ctx_order)]
+                        ctx_cursor += 1
+                        if canonical_key(cand) in self._excluded_for_context(ctx):
+                            continue
+                        out.append((cand, ctx))
+                        self._mark_pending([cand], ctx)
+                        break
+
+            # Top up if the space has few unseen configs left.
+            idx = 0
+            while len(out) < target_n and idx < target_n * 4:
+                ctx = ctx_order[idx % len(ctx_order)]
+                idx += 1
                 excluded = self._excluded_for_context(ctx)
                 picked = self.space.sample(1, self._rng, exclude=excluded, validate=True)
-                if picked:
-                    out.append((picked[0], ctx))
-                    self._mark_pending(picked, ctx)
+                if not picked:
+                    break
+                out.append((picked[0], ctx))
+                self._mark_pending(picked, ctx)
             return out
 
         self._fit_models()
@@ -737,6 +891,15 @@ class Optimizer:
                 unseen.extend(rem)
             else:
                 elites = self._sorted_elites(ctx) or global_elites
+                if elites:
+                    # Include 1-coordinate local neighbors of the incumbent so high-cardinality
+                    # knobs (e.g. MatrixInstruction tiles) are systematically scored alongside
+                    # the best known pipeline parameters instead of relying on random mutation luck.
+                    for nb in self.space.local_neighbors(elites[0], self._rng):
+                        ck_c = canonical_key(nb)
+                        if ck_c not in local_seen and self.space.passes_pre_filter(nb):
+                            local_seen.add(ck_c)
+                            unseen.append(nb)
                 n_mut = max(8, candidates_per_context // 2)
                 if elites:
                     top_k = elites[: min(16, len(elites))]
@@ -753,7 +916,9 @@ class Optimizer:
                             local_seen.add(ck_c)
                             unseen.append(cand)
                 n_rand = max(8, candidates_per_context - n_mut)
-                fresh = self.space.sample(n_rand, self._rng, exclude=local_seen, validate=False)
+                fresh = self.space.sample_stratified(
+                    n_rand, self._rng, exclude=local_seen, validate=False
+                )
                 for cand in fresh:
                     ck_c = canonical_key(cand)
                     if ck_c not in local_seen:
@@ -801,12 +966,15 @@ class Optimizer:
             best_scalar=np.asarray(best_scalars, dtype=np.float64),
         )
 
-        # Reserve a small model-guided discovery slice (`n_discover`) for unseen configs so
-        # multi-context batches never stall at 0 new compiles when cached transfers dominate.
+        # Reserve an unseen discovery slice (`n_discover`) split between model-guided high-EI
+        # new configs and genuine stratified random exploration (SMAC3 interleaved RandomDesign)
+        # so multi-context search can never lock out an entire region on early false negatives.
         n_discover = 0
         if self.batch.explore_frac > 0.0 and n >= 4:
             n_discover = max(1, int(round(n * self.batch.explore_frac)))
             n_discover = min(n_discover, n - 1)
+        n_rand_explore = 1 if n_discover >= 2 else (1 if (n_discover == 1 and self._rng.random() < 0.5) else 0)
+        n_model_discover = n_discover - n_rand_explore
         n_joint = n - n_discover
 
         order = np.argsort(-scores)
@@ -815,9 +983,7 @@ class Optimizer:
         per_ctx_count: dict[tuple[Any, ...], int] = {}
         unseen_cfg_chosen: set[tuple[Any, ...]] = set()
 
-        def _try_add(idx: int, *, require_unseen: bool = False) -> bool:
-            cfg = all_cfgs[idx]
-            ctx = all_ctxs[idx]
+        def _try_add_pair(cfg: Config, ctx: dict[str, Any], *, require_unseen: bool = False) -> bool:
             cfg_key = canonical_key(cfg)
             if require_unseen and cfg_key in cached_by_key:
                 return False
@@ -829,7 +995,9 @@ class Optimizer:
             if max_per_context is not None and per_ctx_count.get(ctx_key, 0) >= max_per_context:
                 return False
             pair_key = canonical_key(cfg, ctx)
-            if pair_key in chosen_keys:
+            if pair_key in chosen_keys or pair_key in self._pending:
+                return False
+            if cfg_key in self._excluded_for_context(ctx):
                 return False
             if not self.space.is_valid(cfg):
                 return False
@@ -841,6 +1009,9 @@ class Optimizer:
             self._mark_pending([cfg], ctx)
             return True
 
+        def _try_add(idx: int, *, require_unseen: bool = False) -> bool:
+            return _try_add_pair(all_cfgs[idx], all_ctxs[idx], require_unseen=require_unseen)
+
         # 1. Joint EI/cost slots (mixes cheap cached cross-shape transfers + high-EI new configs).
         for idx in order:
             _try_add(int(idx), require_unseen=False)
@@ -848,13 +1019,36 @@ class Optimizer:
                 break
 
         # 2. Model-guided discovery slots (top-ranked unseen configs by EI/cost).
-        if len(chosen) < n:
+        target_after_model = n_joint + n_model_discover
+        if len(chosen) < target_after_model:
             for idx in order:
                 _try_add(int(idx), require_unseen=True)
-                if len(chosen) >= n:
+                if len(chosen) >= target_after_model:
                     break
 
-        # 3. Top up from any remaining valid ranked pairs if unseen pool is exhausted.
+        # 3. Genuine stratified random exploration slots (unweighted by surrogate/feasibility
+        # so early false-negative spill beliefs can always be corrected).
+        if n_rand_explore > 0 and len(chosen) < n:
+            known_cfgs = set(cached_by_key.keys()) | unseen_cfg_chosen
+            known_cfgs |= {canonical_key(o.config) for o in self.observations}
+            rand_cands = self.space.sample_stratified(
+                max(n_rand_explore * 8, 24),
+                self._rng,
+                exclude=known_cfgs,
+                validate=False,
+            )
+            ctx_perm = [contexts[int(i)] for i in self._rng.permutation(len(contexts))]
+            ctx_pos = 0
+            for cand in rand_cands:
+                if len(chosen) >= n:
+                    break
+                for _ in range(len(ctx_perm)):
+                    ctx = ctx_perm[ctx_pos % len(ctx_perm)]
+                    ctx_pos += 1
+                    if _try_add_pair(cand, ctx, require_unseen=True):
+                        break
+
+        # 4. Top up from any remaining valid ranked pairs if unseen pool is exhausted.
         if len(chosen) < n:
             for idx in order:
                 _try_add(int(idx), require_unseen=False)
