@@ -84,3 +84,46 @@ def test_laplace_feasibility_bounds_calibration_and_single_class_fallback() -> N
         lf_edge.fit(X[:10], np.full(10, flag, dtype=bool), seed=1)
         assert np.allclose(lf_edge.predict_proba(X[10:15]), 1.0)
     assert np.allclose(LaplaceFeasibility().predict_proba(X[:3]), 1.0)
+
+
+def test_zero_var_column_pruning_and_smac3_max_features_accuracy() -> None:
+    """Zero-variance columns get exact 0 importance without hurting SMAC3-RF accuracy."""
+    rng = np.random.default_rng(7)
+    X_cfg = rng.uniform(0.0, 1.0, size=(80, 4))
+    y_cfg = (2.0 * (X_cfg[:, 0] - 0.5) ** 2 + 0.5 * X_cfg[:, 1])[:, None]
+
+    # Add 20 constant noise columns that must be pruned cleanly before fitting.
+    X_full = np.hstack([X_cfg, np.full((80, 20), 3.14)])
+    rf = RandomForestSurrogate(n_estimators=48, min_samples_leaf=1, log_transform=False)
+    rf.fit(X_full, y_cfg, seed=7)
+
+    imps = dict(rf.feature_importances())
+    for c_idx in range(4, 24):
+        assert imps[f"f{c_idx}"] == 0.0
+    assert imps["f0"] + imps["f1"] > 0.80
+    assert min(imps["f0"], imps["f1"]) > 3.0 * max(imps["f2"], imps["f3"])
+
+    X_test = np.hstack([rng.uniform(0.0, 1.0, size=(30, 4)), np.full((30, 20), 3.14)])
+    y_true = (2.0 * (X_test[:, 0] - 0.5) ** 2 + 0.5 * X_test[:, 1])[:, None]
+    mu, sig = rf.predict(X_test)
+    assert float(np.sqrt(np.mean((mu - y_true) ** 2))) < 0.12
+    assert np.all(sig > 0.0)
+
+
+def test_tree_co_split_matrix_detects_coupled_multiplicative_parameters() -> None:
+    """Tree co-split matrix must rank a strongly coupled pair (x0, x1) above all uncoupled pairs."""
+    rng = np.random.default_rng(21)
+    # 6 parameters: x0 and x1 interact strongly via XOR/product ridge; x2..x5 are independent noise.
+    X = rng.integers(0, 4, size=(240, 6)).astype(np.float64)
+    y = (np.abs((X[:, 0] + 1.0) * (X[:, 1] + 1.0) - 6.0) + 0.05 * rng.normal(size=240))[:, None]
+
+    rf = RandomForestSurrogate(n_estimators=64, min_samples_leaf=1, log_transform=False)
+    rf.fit(X, y, seed=21)
+    C = rf.co_split_matrix(list(range(6)), 6)
+
+    assert C.shape == (6, 6)
+    assert np.allclose(C, C.T)
+    assert np.allclose(np.diag(C), 0.0)
+    # (0, 1) must be the single strongest off-diagonal coupling pair.
+    off_max = float(np.max(C))
+    assert np.isclose(C[0, 1], off_max) and C[0, 1] > 1.7 * float(np.median(C[np.triu_indices(6, 1)]))

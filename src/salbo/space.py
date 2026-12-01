@@ -168,42 +168,69 @@ class FloatParam(Parameter):
         return self.values
 
 
-def _build_numeric_vector_neighbors(choices: tuple[Any, ...]) -> tuple[tuple[int, ...], ...] | None:
-    """Precompute 1-coordinate / nearest-L1 neighbors when choices are equal-length numeric vectors."""
+def _build_numeric_vector_structure(
+    choices: tuple[Any, ...],
+) -> tuple[
+    tuple[tuple[int, ...], ...] | None,
+    np.ndarray | None,
+    tuple[int, ...] | None,
+    dict[tuple[int, ...], int] | None,
+    np.ndarray | None,
+]:
+    """Precompute coordinate codes and 1-coord / iso-product neighbors for numeric-vector choices."""
     n = len(choices)
     if n <= 2:
-        return None
+        return None, None, None, None, None
     if not all(isinstance(v, (list, tuple)) for v in choices):
-        return None
+        return None, None, None, None, None
     length = len(choices[0])
     if length == 0 or any(len(v) != length for v in choices):
-        return None
+        return None, None, None, None, None
     if not all(
         isinstance(el, (int, float, np.number)) and not isinstance(el, bool)
         for v in choices
         for el in v
     ):
-        return None
+        return None, None, None, None, None
 
     arr = np.asarray(choices, dtype=np.float64)
     # Normalize each varying coordinate so L1 distance treats all axes comparably.
     span = np.ptp(arr, axis=0)
     varying = span > 1e-12
     if not np.any(varying):
-        return None
+        return None, None, None, None, None
     norm = (arr[:, varying] - np.min(arr[:, varying], axis=0)) / span[varying]
     raw_var = arr[:, varying]
+
+    # Build integer coordinate codes along each varying axis when >= 2 varying axes exist.
+    n_var = raw_var.shape[1]
+    coord_codes: np.ndarray | None = None
+    coord_cards: tuple[int, ...] | None = None
+    coord_lookup: dict[tuple[int, ...], int] | None = None
+    coord_norm: np.ndarray | None = None
+    if n_var >= 2:
+        codes = np.empty((n, n_var), dtype=np.int32)
+        cards: list[int] = []
+        for col in range(n_var):
+            uniq, inv = np.unique(raw_var[:, col], return_inverse=True)
+            codes[:, col] = inv.astype(np.int32)
+            cards.append(int(uniq.size))
+        coord_codes = codes
+        coord_cards = tuple(cards)
+        coord_lookup = {tuple(int(x) for x in codes[i]): i for i in range(n)}
+        coord_norm = norm
 
     neighbors: list[tuple[int, ...]] = []
     for i in range(n):
         diff_mask = np.abs(raw_var - raw_var[i]) > 1e-12
         hamming = np.sum(diff_mask, axis=1)
         l1 = np.sum(np.abs(norm - norm[i]), axis=1)
-        # Prefer choices differing in exactly 1 varying coordinate; keep the closest on each axis.
+        # Prefer choices differing in 1 varying coordinate (closest +/-1 on each axis) PLUS
+        # iso-product 2-coordinate swaps (v[a]*v[b] == cur[a]*cur[b], e.g. tile/wave trade-offs).
         one_coord = np.where(hamming == 1)[0]
+        picked: set[int] = set()
         if one_coord.size > 0:
-            picked: set[int] = set()
-            for col in range(raw_var.shape[1]):
+            for col in range(n_var):
                 axis_idx = one_coord[diff_mask[one_coord, col]]
                 if axis_idx.size == 0:
                     continue
@@ -214,14 +241,28 @@ def _build_numeric_vector_neighbors(choices: tuple[Any, ...]) -> tuple[tuple[int
                     picked.add(int(neg[int(np.argmax(raw_var[neg, col]))]))
                 if pos.size > 0:
                     picked.add(int(pos[int(np.argmin(raw_var[pos, col]))]))
-            if picked:
-                neighbors.append(tuple(sorted(picked)))
-                continue
+        two_coord = np.where(hamming == 2)[0]
+        if two_coord.size > 0 and n_var >= 2:
+            best_iso: dict[tuple[int, int], tuple[float, int]] = {}
+            for j in two_coord:
+                cols = np.where(diff_mask[j])[0]
+                c0, c1 = int(cols[0]), int(cols[1])
+                if raw_var[i, c0] > 0.0 and raw_var[i, c1] > 0.0:
+                    if abs(raw_var[j, c0] * raw_var[j, c1] - raw_var[i, c0] * raw_var[i, c1]) <= 1e-9:
+                        dist = float(l1[j])
+                        pair_key = (c0, c1)
+                        if pair_key not in best_iso or dist < best_iso[pair_key][0]:
+                            best_iso[pair_key] = (dist, int(j))
+            for _, j_idx in best_iso.values():
+                picked.add(j_idx)
+        if picked:
+            neighbors.append(tuple(sorted(picked)))
+            continue
         # Fallback when no 1-coordinate neighbors exist: up to 4 nearest by normalized L1.
         order = np.argsort(l1)
         nearest = [int(j) for j in order if int(j) != i][:4]
         neighbors.append(tuple(nearest))
-    return tuple(neighbors)
+    return tuple(neighbors), coord_codes, coord_cards, coord_lookup, coord_norm
 
 
 @dataclass(frozen=True)
@@ -231,14 +272,29 @@ class ChoiceParam(Parameter):
     name: str
     choices: tuple[Any, ...]
     _neighbors: tuple[tuple[int, ...], ...] | None = field(default=None, repr=False, compare=False)
+    _coord_codes: np.ndarray | None = field(default=None, repr=False, compare=False)
+    _coord_cards: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
+    _coord_lookup: dict[tuple[int, ...], int] | None = field(default=None, repr=False, compare=False)
+    _coord_norm: np.ndarray | None = field(default=None, repr=False, compare=False)
+    _choice_to_idx: dict[Any, int] = field(default_factory=dict, repr=False, compare=False)
 
     def __init__(self, name: str, choices: Sequence[Any]) -> None:
         resolved = tuple(choices)
         if not resolved:
             raise ValueError(f"ChoiceParam '{name}' has no choices")
+        nbs, codes, cards, lookup, norm = _build_numeric_vector_structure(resolved)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "choices", resolved)
-        object.__setattr__(self, "_neighbors", _build_numeric_vector_neighbors(resolved))
+        object.__setattr__(self, "_neighbors", nbs)
+        object.__setattr__(self, "_coord_codes", codes)
+        object.__setattr__(self, "_coord_cards", cards)
+        object.__setattr__(self, "_coord_lookup", lookup)
+        object.__setattr__(self, "_coord_norm", norm)
+        object.__setattr__(
+            self,
+            "_choice_to_idx",
+            {canonical_value(v): i for i, v in enumerate(resolved)},
+        )
 
     def sample(self, rng: np.random.Generator) -> Any:
         return self.choices[int(rng.integers(len(self.choices)))]
@@ -247,16 +303,57 @@ class ChoiceParam(Parameter):
         """Return immediate coordinate neighbors when choices are numeric vectors, else None."""
         if self._neighbors is None:
             return None
-        try:
-            idx = self.choices.index(value)
-        except ValueError:
+        idx = self._choice_to_idx.get(canonical_value(value))
+        if idx is None:
             return None
         return [self.choices[j] for j in self._neighbors[idx]]
+
+    def crossover_values(self, va: Any, vb: Any, rng: np.random.Generator) -> Any:
+        """Recombine two numeric-vector choices within their valid coordinate box."""
+        if self._coord_codes is None or self._coord_lookup is None or self._coord_norm is None:
+            return va if rng.random() < 0.5 else vb
+        ia = self._choice_to_idx.get(canonical_value(va))
+        ib = self._choice_to_idx.get(canonical_value(vb))
+        if ia is None or ib is None or ia == ib:
+            return va
+        ca = self._coord_codes[ia]
+        cb = self._coord_codes[ib]
+        diff = np.where(ca != cb)[0]
+        if diff.size < 2:
+            return va if rng.random() < 0.5 else vb
+
+        # Draw a non-trivial mask over differing coordinates (at least 1 from a and 1 from b).
+        mask = rng.random(diff.size) < 0.5
+        if np.all(mask) or not np.any(mask):
+            flip = int(rng.integers(diff.size))
+            mask[flip] = not mask[flip]
+        ct = ca.copy()
+        ct[diff[mask]] = cb[diff[mask]]
+        hit = self._coord_lookup.get(tuple(int(x) for x in ct))
+        if hit is not None:
+            return self.choices[hit]
+
+        # Valid-box projection: keep valid choices strictly inside the parent coordinate box.
+        in_box = np.all((self._coord_codes == ca) | (self._coord_codes == cb), axis=1)
+        in_box[ia] = False
+        in_box[ib] = False
+        valid_idx = np.where(in_box)[0]
+        if valid_idx.size > 0:
+            # Target normalized vector mixes parent normalized coordinates along the same mask.
+            target_norm = self._coord_norm[ia].copy()
+            target_norm[diff[mask]] = self._coord_norm[ib, diff[mask]]
+            dists = np.sum(np.abs(self._coord_norm[valid_idx] - target_norm), axis=1)
+            min_d = float(np.min(dists))
+            tied = valid_idx[dists <= min_d + 1e-12]
+            return self.choices[int(tied[int(rng.integers(tied.size))])]
+        return va if rng.random() < 0.5 else vb
 
     def mutate(self, value: Any, rng: np.random.Generator) -> Any:
         if len(self.choices) == 1:
             return self.choices[0]
-        idx = self.choices.index(value)
+        idx = self._choice_to_idx.get(canonical_value(value))
+        if idx is None:
+            return self.sample(rng)
         if self._neighbors is not None and self._neighbors[idx] and rng.random() < 0.6:
             nbs = self._neighbors[idx]
             return self.choices[nbs[int(rng.integers(len(nbs)))]]
@@ -357,6 +454,7 @@ class SearchSpace:
         *,
         pre_filter: Predicate | None = None,
         validator: Predicate | None = None,
+        defaults: Mapping[str, Any] | None = None,
     ) -> None:
         if not params:
             raise ValueError("SearchSpace requires at least one parameter")
@@ -367,6 +465,23 @@ class SearchSpace:
         self._by_name: dict[str, Parameter] = {p.name: p for p in self.params}
         self.pre_filter = pre_filter
         self.validator = validator
+        self.defaults: Config | None = None
+        if defaults:
+            resolved_defaults: Config = {}
+            for p in self.params:
+                if p.name not in defaults:
+                    continue
+                val = defaults[p.name]
+                dvals = p.discrete_values()
+                if dvals is not None:
+                    vkey = canonical_value(val)
+                    matched = next((dv for dv in dvals if canonical_value(dv) == vkey), None)
+                    if matched is not None:
+                        resolved_defaults[p.name] = dict(matched) if isinstance(matched, dict) else matched
+                else:
+                    resolved_defaults[p.name] = val
+            if resolved_defaults:
+                self.defaults = resolved_defaults
 
     @classmethod
     def from_dict(
@@ -519,6 +634,58 @@ class SearchSpace:
 
         return [{p.name: columns[p.name][row_idx] for p in self.params} for row_idx in range(block_n)]
 
+    def _sparse_default_block(self, block_n: int, rng: np.random.Generator) -> list[Config]:
+        """Generate `block_n` default-anchored sparse perturbations for high-dimensional spaces.
+
+        In spaces with >15 knobs, flipping many knobs simultaneously degrades baseline quality
+        and causes incompatible collisions. The first `pure_rows` rows establish unpoisoned
+        baselines at pure `defaults` (exploring unanchored knobs like tile geometry), while the
+        remaining rows deal ALL anchored parameters evenly across sparse rows so 100% of knobs
+        receive variance in the initial design instead of starving untouched knobs.
+        """
+        assert self.defaults is not None
+        base_strat = self._stratified_block(block_n, rng)
+        out: list[Config] = []
+        unanchored = [p.name for p in self.params if p.name not in self.defaults]
+        anchored = [p.name for p in self.params if p.name in self.defaults]
+        perm = [anchored[int(i)] for i in rng.permutation(len(anchored))] if anchored else []
+        cursor = 0
+        pure_rows = max(2, block_n // 5) if unanchored else 1
+        if pure_rows >= block_n:
+            pure_rows = max(0, block_n - 1)
+        perturb_rows = max(1, block_n - pure_rows)
+        # During initial warmup blocks (block_n >= 8), spread perturbations across all anchored
+        # knobs (capped at 8 flips/row to preserve sparsity & feasibility).
+        cover_k = (
+            min(8, max(2, math.ceil(len(perm) / float(perturb_rows))))
+            if (perm and block_n >= 8)
+            else 0
+        )
+
+        for row_idx in range(block_n):
+            cfg: Config = {}
+            for p in self.params:
+                if p.name in self.defaults:
+                    dv = self.defaults[p.name]
+                    cfg[p.name] = dict(dv) if isinstance(dv, dict) else dv
+                else:
+                    sv = base_strat[row_idx][p.name]
+                    cfg[p.name] = dict(sv) if isinstance(sv, dict) else sv
+            if row_idx < pure_rows:
+                out.append(cfg)
+                continue
+            if perm:
+                k_flip = min(len(perm), cover_k) if cover_k > 0 else min(len(perm), int(rng.integers(2, 4)))
+                for _ in range(k_flip):
+                    pname = perm[cursor % len(perm)]
+                    cursor += 1
+                    sv = base_strat[row_idx][pname]
+                    if canonical_value(sv) == canonical_value(cfg[pname]):
+                        sv = self._by_name[pname].mutate(cfg[pname], rng)
+                    cfg[pname] = dict(sv) if isinstance(sv, dict) else sv
+            out.append(cfg)
+        return out
+
     def sample_stratified(
         self,
         n: int,
@@ -531,9 +698,13 @@ class SearchSpace:
         if n <= 0:
             return []
         seen = set(exclude) if exclude is not None else set()
-        # Keep the primary n-row stratified block intact before touching overflow rows so
-        # unconstrained spaces satisfy exact discrepancy |count_j - n/k| <= 1 on every column.
-        rows = self._stratified_block(n, rng) + self._stratified_block(max(n, 8), rng)
+        use_sparse = self.defaults is not None and len(self.params) > 15
+        if use_sparse:
+            rows = self._sparse_default_block(n, rng) + self._sparse_default_block(max(n * 3, 24), rng)
+        else:
+            # Keep the primary n-row stratified block intact before touching overflow rows so
+            # unconstrained spaces satisfy exact discrepancy |count_j - n/k| <= 1 on every column.
+            rows = self._stratified_block(n, rng) + self._stratified_block(max(n, 8), rng)
         out: list[Config] = []
         for cfg in rows:
             if len(out) >= n:
@@ -547,7 +718,20 @@ class SearchSpace:
             out.append(cfg)
 
         if len(out) < n:
-            out.extend(self.sample(n - len(out), rng, exclude=seen, validate=validate))
+            if use_sparse:
+                extra = self._sparse_default_block(max((n - len(out)) * 6, 48), rng)
+                for cfg in extra:
+                    if len(out) >= n:
+                        break
+                    key = canonical_key(cfg)
+                    if key in seen or not self.passes_pre_filter(cfg):
+                        continue
+                    if validate and not self.is_valid(cfg):
+                        continue
+                    seen.add(key)
+                    out.append(cfg)
+            if len(out) < n:
+                out.extend(self.sample(n - len(out), rng, exclude=seen, validate=validate))
         return out
 
     def local_neighbors(
@@ -556,10 +740,39 @@ class SearchSpace:
         rng: np.random.Generator,
         *,
         max_per_param: int = 8,
+        param_weights: Mapping[str, float] | None = None,
+        priority_params: Sequence[str] | set[str] | None = None,
+        max_total: int | None = None,
     ) -> list[Config]:
         """Return valid 1-coordinate neighbors of `config` (SMAC3 local search operator)."""
+        params_order = list(self.params)
+        prio_set = set(priority_params) if priority_params else set()
+        if len(params_order) > 24:
+            # Always include unanchored primary knobs (not in defaults) and untested priority
+            # knobs first, then sample remaining knobs fairly without alphabetical bias.
+            unanchored = [
+                p for p in params_order
+                if self.defaults is not None and p.name not in self.defaults and p.name not in prio_set
+            ]
+            prio_list = [p for p in params_order if p.name in prio_set]
+            rest_list = [p for p in params_order if p not in unanchored and p.name not in prio_set]
+            rng.shuffle(prio_list)
+            head = unanchored + prio_list[:6]
+            n_pick_rest = max(0, min(len(rest_list), 16 - len(head)))
+            if rest_list and n_pick_rest > 0:
+                if param_weights is not None:
+                    w_arr = np.array([max(1e-6, float(param_weights.get(p.name, 1.0))) for p in rest_list])
+                    w_arr /= np.sum(w_arr)
+                    chosen_idx = rng.choice(len(rest_list), size=n_pick_rest, replace=False, p=w_arr)
+                else:
+                    chosen_idx = rng.choice(len(rest_list), size=n_pick_rest, replace=False)
+                picked_rest = [rest_list[int(i)] for i in chosen_idx]
+            else:
+                picked_rest = []
+            params_order = head + picked_rest
+
         neighbors: list[Config] = []
-        for p in self.params:
+        for p in params_order:
             cur_val = config[p.name]
             dvals = p.discrete_values()
             alts: list[Any] = []
@@ -605,28 +818,108 @@ class SearchSpace:
                 nb[p.name] = alt
                 if self.passes_pre_filter(nb):
                     neighbors.append(nb)
+        if max_total is not None and len(neighbors) > max_total:
+            pick = rng.choice(len(neighbors), size=max_total, replace=False)
+            neighbors = [neighbors[int(i)] for i in pick]
         return neighbors
 
-    def crossover(self, a: Config, b: Config, rng: np.random.Generator) -> Config:
-        """Uniform crossover across parameters."""
+    def crossover(
+        self,
+        a: Config,
+        b: Config,
+        rng: np.random.Generator,
+        *,
+        blocks: Sequence[tuple[int, ...]] | None = None,
+    ) -> Config:
+        """Block-preserving crossover with valid coordinate-box vector recombination."""
         child: Config = {}
-        for p in self.params:
-            src = a if rng.random() < 0.5 else b
-            val = src[p.name]
+        sparse_bias = self.defaults is not None and len(self.params) > 15
+        iter_blocks = blocks if blocks is not None else [(i,) for i in range(len(self.params))]
+
+        for grp in iter_blocks:
+            if len(grp) >= 2:
+                # Preserve coupled linkage blocks atomically from one parent.
+                src = a if rng.random() < 0.5 else b
+                for col in grp:
+                    p = self.params[col]
+                    val = src[p.name]
+                    child[p.name] = dict(val) if isinstance(val, dict) else val
+                continue
+            p = self.params[grp[0]]
+            va, vb = a[p.name], b[p.name]
+            if isinstance(p, ChoiceParam) and p._coord_codes is not None and canonical_value(va) != canonical_value(vb):
+                val = p.crossover_values(va, vb, rng)
+            elif sparse_bias and p.name in self.defaults:  # type: ignore[operator]
+                def_key = canonical_value(self.defaults[p.name])  # type: ignore[index]
+                a_is_def = canonical_value(va) == def_key
+                b_is_def = canonical_value(vb) == def_key
+                if a_is_def != b_is_def:
+                    val = (va if a_is_def else vb) if rng.random() < 0.65 else (vb if a_is_def else va)
+                else:
+                    val = va if rng.random() < 0.5 else vb
+            else:
+                val = va if rng.random() < 0.5 else vb
             child[p.name] = dict(val) if isinstance(val, dict) else val
         return child
 
-    def mutate(self, config: Config, rng: np.random.Generator, mut_rate: float) -> Config:
-        """Mutate each parameter independently with probability mut_rate (at least one)."""
+    def _mutate_param_value(
+        self,
+        p: Parameter,
+        cur_val: Any,
+        rng: np.random.Generator,
+        *,
+        revert_prob: float = 0.5,
+    ) -> Any:
+        """Mutate one parameter, optionally reverting non-default low-importance knobs to default."""
+        if (
+            revert_prob > 0.0
+            and self.defaults is not None
+            and len(self.params) > 15
+            and p.name in self.defaults
+        ):
+            dv = self.defaults[p.name]
+            if canonical_value(cur_val) != canonical_value(dv) and rng.random() < revert_prob:
+                return dict(dv) if isinstance(dv, dict) else dv
+        return p.mutate(cur_val, rng)
+
+    def mutate(
+        self,
+        config: Config,
+        rng: np.random.Generator,
+        mut_rate: float,
+        *,
+        param_weights: Mapping[str, float] | None = None,
+    ) -> Config:
+        """Mutate parameters independently (optionally weighted by surrogate importance)."""
         child = {k: (dict(v) if isinstance(v, dict) else v) for k, v in config.items()}
+        n_params = len(self.params)
+        if param_weights is not None and n_params > 1:
+            raw = np.array([max(1e-6, float(param_weights.get(p.name, 1.0))) for p in self.params])
+            norm = raw / np.sum(raw)
+            # Keep expected flips per mutation bounded (~1.5-2.5) even in 50+ knob spaces.
+            expected_flips = max(1.0, min(2.5, float(mut_rate) * n_params))
+            probs = np.minimum(0.85, norm * expected_flips)
+            mutated = False
+            for idx, p in enumerate(self.params):
+                if rng.random() < probs[idx]:
+                    child[p.name] = self._mutate_param_value(p, child[p.name], rng)
+                    mutated = True
+            if not mutated:
+                pick_i = int(rng.choice(n_params, p=norm))
+                p = self.params[pick_i]
+                child[p.name] = self._mutate_param_value(p, child[p.name], rng)
+            return child
+
+        # In high-D spaces (>15 knobs), cap effective per-param rate so mutation stays local.
+        eff_rate = min(mut_rate, 2.0 / n_params) if n_params > 15 else mut_rate
         mutated = False
         for p in self.params:
-            if rng.random() < mut_rate:
-                child[p.name] = p.mutate(child[p.name], rng)
+            if rng.random() < eff_rate:
+                child[p.name] = self._mutate_param_value(p, child[p.name], rng)
                 mutated = True
         if not mutated:
-            pick = self.params[int(rng.integers(len(self.params)))]
-            child[pick.name] = pick.mutate(child[pick.name], rng)
+            pick = self.params[int(rng.integers(n_params))]
+            child[pick.name] = self._mutate_param_value(pick, child[pick.name], rng)
         return child
 
 

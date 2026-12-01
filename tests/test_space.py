@@ -139,3 +139,37 @@ def test_mutation_crossover_and_local_neighbors_preserve_domain_invariants() -> 
     assert {tuple(v) for v in (vec_param.neighbor_values(cur) or [])} == expected_nbs
     local_hits = sum(1 for _ in range(200) if tuple(vec_param.mutate(cur, rng)) in expected_nbs)
     assert local_hits >= 95 and local_hits < 200
+
+
+def test_high_dim_sparse_default_anchored_sampling_and_weighted_mutation() -> None:
+    """In >15-knob spaces with defaults, sparse sampling preserves feasibility and covers all knobs."""
+    params = [ChoiceParam(f"k{i}", [0, 1, 2]) for i in range(24)]
+    defaults = {f"k{i}": 0 for i in range(24)}
+    # Simulate realistic pairwise incompatibility: flipping >6 knobs simultaneously almost always fails.
+    space = SearchSpace(
+        params,
+        validator=lambda cfg: sum(1 for v in cfg.values() if v != 0) <= 5,
+        defaults=defaults,
+    )
+    rng = np.random.default_rng(17)
+    samples = space.sample_stratified(16, rng, validate=True)
+    assert len(samples) == 16
+    # Every sample must be valid (sparse perturbation around defaults) and collectively cover 100% of knobs.
+    touched = {k for cfg in samples for k, v in cfg.items() if v != 0}
+    assert len(touched) == 24
+
+    # Even on 52-knob spaces with n_init=16, covering sparse warmup leaves 0/52 knobs constant.
+    params52 = [ChoiceParam("tile", list(range(32)))] + [
+        ChoiceParam(f"p{i}", [0, 1, 2]) for i in range(51)
+    ]
+    space52 = SearchSpace(params52, defaults={f"p{i}": 0 for i in range(51)})
+    s52 = space52.sample_stratified(16, np.random.default_rng(42), validate=True)
+    assert len(s52) == 16
+    varied52 = {p.name for p in params52 if len({c[p.name] for c in s52}) >= 2}
+    assert len(varied52) == 52
+
+    # Importance-weighted mutation should strongly favor high-weight knobs while keeping a floor.
+    weights = {f"k{i}": (10.0 if i == 0 else 0.1) for i in range(24)}
+    flips_k0 = sum(1 for _ in range(200) if space.mutate(defaults, rng, 0.15, param_weights=weights)["k0"] != 0)
+    flips_k1 = sum(1 for _ in range(200) if space.mutate(defaults, rng, 0.15, param_weights=weights)["k1"] != 0)
+    assert flips_k0 > 3 * max(1, flips_k1)

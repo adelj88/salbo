@@ -1,4 +1,4 @@
-"""Mixed numeric / one-hot feature encoder with CompoundParam unpacking and context features."""
+"""Mixed numeric / one-hot feature encoder with caching, CompoundParam unpacking, and context features."""
 
 from __future__ import annotations
 
@@ -14,16 +14,23 @@ from .space import (
     FloatParam,
     IntParam,
     SearchSpace,
+    canonical_key,
     canonical_value,
 )
+
+# Small discrete integer sets get both numeric/log ordering AND one-hot indicators so tree
+# surrogates can isolate a single level (e.g. block_k == 16) in 1 split instead of 2.
+SMALL_DISCRETE_ONEHOT_MAX: int = 8
 
 
 class MixedEncoder:
     """Encodes configs (and optional context dicts) into float64 feature matrices for tree models.
 
-    Numeric parameters become scalar features (optionally log2-scaled); categorical parameters
-    become one-hot columns; CompoundParam dicts are recursively unpacked into numeric/one-hot
-    sub-features so tree surrogates exploit shared structure across coupled bundles.
+    Numeric parameters become scalar features (optionally log2-scaled), with auxiliary one-hot
+    indicators for small discrete integer sets (`<= 8` values); categorical parameters become
+    one-hot columns; CompoundParam dicts are recursively unpacked into numeric/one-hot
+    sub-features. Encoded config rows are cached by `canonical_key(cfg)` for fast multi-context
+    evaluation.
     """
 
     def __init__(
@@ -32,19 +39,45 @@ class MixedEncoder:
         *,
         context_keys: Sequence[str] | None = None,
         log_context_keys: Sequence[str] | None = None,
+        onehot_small_int: bool = True,
     ) -> None:
         self.space = space
         self._context_keys: tuple[str, ...] = tuple(context_keys) if context_keys else ()
         self._log_context_keys: set[str] = set(log_context_keys) if log_context_keys else set()
-        self._specs: list[tuple[str, str, Any]] = []
+        self._onehot_small_int = bool(onehot_small_int)
+        self._specs: list[tuple[str, str, Any, int]] = []
+        self._col_to_param_index: list[int] = []
+        self._cfg_cache: dict[tuple[Any, ...], np.ndarray] = {}
+        self._ctx_cache: dict[tuple[Any, ...], np.ndarray] = {}
         self._build_specs()
 
+    def _add_spec(self, name: str, kind: str, meta: Any, param_idx: int) -> None:
+        self._specs.append((name, kind, meta, param_idx))
+        if kind == "onehot":
+            self._col_to_param_index.extend([param_idx] * len(meta))
+        elif kind == "compound_onehot":
+            self._col_to_param_index.extend([param_idx] * len(meta[2]))
+        else:
+            self._col_to_param_index.append(param_idx)
+
     def _build_specs(self) -> None:
-        for p in self.space.params:
+        for param_idx, p in enumerate(self.space.params):
             if isinstance(p, IntParam):
-                self._specs.append((p.name, "log_num" if p.log else "num", None))
+                self._add_spec(p.name, "log_num" if p.log else "num", None, param_idx)
+                dvals = p.discrete_values()
+                if (
+                    self._onehot_small_int
+                    and dvals is not None
+                    and 2 <= len(dvals) <= SMALL_DISCRETE_ONEHOT_MAX
+                ):
+                    self._add_spec(
+                        p.name,
+                        "onehot",
+                        [canonical_value(int(v)) for v in dvals],
+                        param_idx,
+                    )
             elif isinstance(p, FloatParam):
-                self._specs.append((p.name, "log_num" if p.log else "num", None))
+                self._add_spec(p.name, "log_num" if p.log else "num", None, param_idx)
             elif isinstance(p, ChoiceParam):
                 choices = list(p.choices)
                 if (
@@ -59,15 +92,15 @@ class MixedEncoder:
                     )
                 ):
                     for idx in range(len(choices[0])):
-                        self._specs.append((f"{p.name}[{idx}]", "seq_num", (p.name, idx)))
+                        self._add_spec(f"{p.name}[{idx}]", "seq_num", (p.name, idx), param_idx)
                 else:
-                    self._specs.append((p.name, "onehot", [canonical_value(c) for c in choices]))
+                    self._add_spec(p.name, "onehot", [canonical_value(c) for c in choices], param_idx)
             elif isinstance(p, CompoundParam):
-                self._add_compound_specs(p)
+                self._add_compound_specs(p, param_idx)
             else:
                 raise TypeError(f"Unsupported Parameter type: {type(p).__name__}")
 
-    def _add_compound_specs(self, param: CompoundParam) -> None:
+    def _add_compound_specs(self, param: CompoundParam, param_idx: int) -> None:
         sub_keys = sorted({k for b in param.bundles for k in b})
         for sk in sub_keys:
             raw_vals = [b.get(sk) for b in param.bundles]
@@ -75,9 +108,9 @@ class MixedEncoder:
             if not non_none:
                 continue
             if all(isinstance(v, bool) for v in non_none):
-                self._specs.append((f"{param.name}.{sk}", "compound_bool", (param.name, sk)))
+                self._add_spec(f"{param.name}.{sk}", "compound_bool", (param.name, sk), param_idx)
             elif all(isinstance(v, (int, float, np.number)) and not isinstance(v, bool) for v in non_none):
-                self._specs.append((f"{param.name}.{sk}", "compound_num", (param.name, sk)))
+                self._add_spec(f"{param.name}.{sk}", "compound_num", (param.name, sk), param_idx)
             elif all(isinstance(v, (list, tuple)) for v in non_none) and len({len(v) for v in non_none}) == 1:
                 length = len(non_none[0])
                 if all(
@@ -86,27 +119,47 @@ class MixedEncoder:
                     for el in v
                 ):
                     for idx in range(length):
-                        self._specs.append(
-                            (f"{param.name}.{sk}[{idx}]", "compound_seq_num", (param.name, sk, idx))
+                        self._add_spec(
+                            f"{param.name}.{sk}[{idx}]",
+                            "compound_seq_num",
+                            (param.name, sk, idx),
+                            param_idx,
                         )
                     continue
                 cats = sorted({canonical_value(v) for v in raw_vals}, key=str)
-                self._specs.append((f"{param.name}.{sk}", "compound_onehot", (param.name, sk, cats)))
+                self._add_spec(f"{param.name}.{sk}", "compound_onehot", (param.name, sk, cats), param_idx)
             else:
                 cats = sorted({canonical_value(v) for v in raw_vals}, key=str)
-                self._specs.append((f"{param.name}.{sk}", "compound_onehot", (param.name, sk, cats)))
+                self._add_spec(f"{param.name}.{sk}", "compound_onehot", (param.name, sk, cats), param_idx)
 
     def ensure_context_keys(self, context: dict[str, Any] | None) -> None:
         """Lazily bind context keys from the first observed context if not explicitly specified."""
         if context is None or self._context_keys:
             return
         self._context_keys = tuple(sorted(context.keys()))
+        self._ctx_cache.clear()
+
+    @property
+    def config_dim(self) -> int:
+        """Number of encoded config feature columns (excluding context columns)."""
+        return len(self._col_to_param_index)
+
+    @property
+    def context_col_indices(self) -> tuple[int, ...]:
+        """Column indices corresponding to context features in `transform()` output."""
+        base = self.config_dim
+        return tuple(range(base, base + len(self._context_keys)))
+
+    @property
+    def col_to_param_index(self) -> list[int]:
+        """Mapping from each feature column index to `SearchSpace.params` index (`-1` for context)."""
+        return list(self._col_to_param_index) + [-1] * len(self._context_keys)
 
     @property
     def feature_names(self) -> list[str]:
         """Human-readable names matching the exact columns produced by `transform()`."""
         names: list[str] = []
-        for name, kind, meta in self._specs:
+        for name, kind, meta, _ in self._specs:
             if kind in ("num", "log_num", "seq_num", "compound_bool", "compound_num", "compound_seq_num"):
                 names.append(name)
             elif kind == "onehot":
@@ -120,9 +173,13 @@ class MixedEncoder:
             names.append(f"ctx.{ck}")
         return names
 
-    def _encode_one(self, config: Config, context: dict[str, Any] | None) -> list[float]:
+    def _encode_config_row(self, config: Config) -> np.ndarray:
+        ck_cfg = canonical_key(config)
+        cached = self._cfg_cache.get(ck_cfg)
+        if cached is not None:
+            return cached
         row: list[float] = []
-        for name, kind, meta in self._specs:
+        for name, kind, meta, _ in self._specs:
             if kind == "num":
                 val = config.get(name, 0.0)
                 row.append(0.0 if val is None else float(val))
@@ -158,16 +215,26 @@ class MixedEncoder:
                 ck = canonical_value(bundle.get(sk))
                 for cat in cats:
                     row.append(1.0 if ck == cat else 0.0)
+        arr = np.asarray(row, dtype=np.float64)
+        self._cfg_cache[ck_cfg] = arr
+        return arr
 
-        if self._context_keys:
-            ctx = context or {}
-            for ck in self._context_keys:
-                val = float(ctx.get(ck, 0.0))
-                if ck in self._log_context_keys:
-                    row.append(math.log2(max(val, 1e-12)))
-                else:
-                    row.append(val)
-        return row
+    def _encode_context_row(self, context: dict[str, Any] | None) -> np.ndarray:
+        ctx = context or {}
+        ck_ctx = canonical_key({}, ctx)
+        cached = self._ctx_cache.get(ck_ctx)
+        if cached is not None:
+            return cached
+        row: list[float] = []
+        for ck in self._context_keys:
+            val = float(ctx.get(ck, 0.0))
+            if ck in self._log_context_keys:
+                row.append(math.log2(max(val, 1e-12)))
+            else:
+                row.append(val)
+        arr = np.asarray(row, dtype=np.float64)
+        self._ctx_cache[ck_ctx] = arr
+        return arr
 
     def transform(
         self,
@@ -186,7 +253,12 @@ class MixedEncoder:
                 if c is not None:
                     self.ensure_context_keys(c)
                     break
-            rows = [self._encode_one(cfg, ctx) for cfg, ctx in zip(configs, contexts)]
-        else:
-            rows = [self._encode_one(cfg, None) for cfg in configs]
-        return np.asarray(rows, dtype=np.float64)
+
+        cfg_mat = np.vstack([self._encode_config_row(cfg) for cfg in configs])
+        if not self._context_keys:
+            return cfg_mat
+        if contexts is None:
+            zero_ctx = np.tile(self._encode_context_row(None), (len(configs), 1))
+            return np.hstack([cfg_mat, zero_ctx])
+        ctx_mat = np.vstack([self._encode_context_row(ctx) for ctx in contexts])
+        return np.hstack([cfg_mat, ctx_mat])

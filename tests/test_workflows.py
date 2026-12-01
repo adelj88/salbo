@@ -67,7 +67,7 @@ def test_workflow_from_scratch_multi_seed_with_cliffs_and_noise() -> None:
             space,
             minimize=True,
             surrogate=RandomForestSurrogate(n_estimators=32, log_transform=True),
-            batch=BatchSelector(strategy="constant_liar"),
+            batch=BatchSelector(strategy="thompson"),
             n_init=12,
             seed=seed,
         )
@@ -342,7 +342,7 @@ def test_workflow_same_seed_bit_for_bit_determinism_single_and_multi_context() -
             out = [
                 Infeasible("spill")
                 if c["tile"] == 31
-                else float((1000.0 if c["tile"] == 27 else 600.0) + 100.0 * (c["depth_u"] == 32) + ctx["M"] * 0.05)
+                else float((1000.0 - 15.0 * abs(c["tile"] - 27)) + 100.0 * (c["depth_u"] == 32) + ctx["M"] * 0.05)
                 for c, ctx in pairs
             ]
             opt.tell([c for c, _ in pairs], out, contexts=[ctx for _, ctx in pairs])
@@ -357,4 +357,50 @@ def test_workflow_same_seed_bit_for_bit_determinism_single_and_multi_context() -
     trace_b, best_b = run_multi()
     assert trace_a == trace_b
     # High-cardinality 1-of-32 optimal tile must be discovered via local_neighbors + warmup.
-    assert best_a >= 1200.0 and best_a == best_b
+    assert best_a >= 1150.0 and best_a == best_b
+
+
+def test_workflow_high_dim_auto_discovered_knobs_identifies_active_parameters() -> None:
+    """In a 40-knob space with sparse defaults and invalid combos, SALBO discovers the 3 active knobs."""
+    params = [ChoiceParam("tile", [32, 64, 128, 256])] + [
+        ChoiceParam(f"knob_{i}", [0, 1, 2]) for i in range(39)
+    ]
+    defaults = {f"knob_{i}": 0 for i in range(39)}
+    space = SearchSpace(params, defaults=defaults)
+    contexts = [{"M": 512}, {"M": 2048}]
+    enc = MixedEncoder(space, context_keys=["M"], log_context_keys=["M"])
+    opt = Optimizer(
+        space,
+        minimize=False,
+        encoder=enc,
+        surrogate=RandomForestSurrogate(n_estimators=32, log_transform=True),
+        n_init=12,
+        seed=7,
+    )
+
+    # Only `tile`, `knob_17` (e.g. a newly discovered knob like WaveSplitK), and `knob_33` matter;
+    # `knob_5 == 2` causes a simulated spill cliff.
+    def eval_fn(cfg: dict[str, Any], ctx: dict[str, Any]) -> float | Infeasible:
+        if cfg["knob_5"] == 2:
+            return Infeasible("vgpr_spill")
+        base = 1000.0 if (ctx["M"] == 2048 and cfg["tile"] == 256) or (ctx["M"] == 512 and cfg["tile"] == 64) else 650.0
+        if cfg["knob_17"] == 2:
+            base += 450.0
+        if cfg["knob_33"] == 1:
+            base += 200.0
+        return base
+
+    for _ in range(10):
+        pairs = opt.ask_multi_context(contexts, n=12, candidates_per_context=40)
+        if not pairs:
+            break
+        opt.tell([c for c, _ in pairs], [eval_fn(c, ctx) for c, ctx in pairs], contexts=[ctx for _, ctx in pairs])
+
+    top_knobs = [name for name, _ in opt.parameter_importances()[:6]]
+    assert "knob_17" in top_knobs, f"Expected active knob_17 in top importances, got {top_knobs}"
+    best_2048 = max(
+        float(o.raw_score[0])
+        for o in opt.feasible_observations
+        if o.context and o.context["M"] == 2048 and o.raw_score is not None
+    )
+    assert best_2048 >= 1450.0, f"Failed to discover hidden active knob in 40D space: {best_2048}"

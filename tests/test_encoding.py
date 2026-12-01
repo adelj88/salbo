@@ -11,7 +11,7 @@ from salbo import ChoiceParam, CompoundParam, FloatParam, IntParam, MixedEncoder
 def test_mixed_encoder_numeric_log_onehot_compound_and_context_invariants() -> None:
     space = SearchSpace(
         [
-            IntParam("depth", low=8, high=64, log=True),
+            IntParam("depth", [8, 16, 32, 64], log=True),
             FloatParam("ratio", low=0.25, high=4.0, log=True),
             ChoiceParam("layout", ["NN", "NT", "TN"]),
             CompoundParam(
@@ -28,16 +28,25 @@ def test_mixed_encoder_numeric_log_onehot_compound_and_context_invariants() -> N
     ]
     ctxs = [{"M": 128, "N": 256}, {"M": 512, "N": 256}, {"M": 2048, "N": 1024}]
     X = enc.transform(cfgs, ctxs)
+    names = enc.feature_names
 
-    assert X.shape == (3, len(enc.feature_names))
+    assert X.shape == (3, len(names))
     assert np.all(np.isfinite(X))
-    # Log-encoded columns must be strictly monotone and evenly spaced for geometric progressions.
-    assert np.isclose(X[1, 0] - X[0, 0], 2.0 * (X[2, 0] - X[1, 0]), atol=1e-9)
-    assert np.isclose(X[1, 1] - X[0, 1], X[2, 1] - X[1, 1], atol=1e-9)
-    # One-hot block for 3 categorical levels must sum to 1 per row and form identity.
-    onehot = X[:, 2:5]
-    assert np.allclose(onehot, np.eye(3))
-    # Deterministic re-encoding.
+    # Small discrete IntParam gets both log-numeric column and one-hot indicators.
+    i_depth = names.index("depth")
+    i_ratio = names.index("ratio")
+    assert np.isclose(X[1, i_depth] - X[0, i_depth], 2.0 * (X[2, i_depth] - X[1, i_depth]), atol=1e-9)
+    assert np.isclose(X[1, i_ratio] - X[0, i_ratio], X[2, i_ratio] - X[1, i_ratio], atol=1e-9)
+    depth_oh_cols = [names.index(f"depth={v}") for v in (8, 16, 32, 64)]
+    assert np.allclose(X[:, depth_oh_cols].sum(axis=1), 1.0)
+    # One-hot block for 3 categorical levels must form identity.
+    layout_cols = [names.index(f"layout={v}") for v in ("NN", "NT", "TN")]
+    assert np.allclose(X[:, layout_cols], np.eye(3))
+    # Context column indices and col_to_param_index align with feature_names.
+    assert enc.context_col_indices == (len(names) - 2, len(names) - 1)
+    assert enc.col_to_param_index[-2:] == [-1, -1]
+    assert all(p >= 0 for p in enc.col_to_param_index[:-2])
+    # Cached re-encoding is bit-for-bit identical.
     assert np.array_equal(X, enc.transform(cfgs, ctxs))
 
 
@@ -56,4 +65,5 @@ def test_mixed_encoder_handles_missing_context_and_unknown_values() -> None:
     # Unknown categorical value yields an all-zero one-hot slice rather than crashing.
     X_unk = enc.transform([{"x": 2, "c": "unknown"}], [{"M": 128}])
     assert np.all(np.isfinite(X_unk))
-    assert np.allclose(X_unk[0, 1:3], 0.0)
+    c_cols = [enc.feature_names.index(f"c={v}") for v in ("a", "b")]
+    assert np.allclose(X_unk[0, c_cols], 0.0)

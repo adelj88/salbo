@@ -1,6 +1,6 @@
 # SALBO
 
-SALBO (Surrogate Ask-tell Laplace Bayesian Optimizer) is a small Python library built for GPU kernel optimization (tile sizes, wave/workgroup layouts, unroll depth, LDS/VGPR spill cliffs, and multi-shape GEMM tuning). It implements Batch SMAC, Laplace-smoothed Expected Improvement with Constraints (EIC), and SAEA using only `numpy` and `scikit-learn`.
+SALBO (Surrogate Ask-tell Laplace Bayesian Optimizer) is a small Python library built for GPU kernel optimization (tile sizes, wave/workgroup layouts, unroll depth, LDS/VGPR spill cliffs, and multi-shape GEMM tuning). It combines a penalized-infeasible Random Forest surrogate, Laplace-smoothed Expected Improvement with Constraints (EIC), population-free bias-corrected Mutual-Information EDA (`LinkageEDA`), and parallel Thompson sampling using only `numpy` and `scikit-learn`.
 
 Because there are no GPU, compiler, or framework dependencies inside `salbo`, you can plug in any GPU kernel binary, compiler schedule, Python callback, or agent loop without modifying the library.
 
@@ -15,9 +15,9 @@ This repository aims to:
 
 ## Overview
 
-SALBO fits two Random Forests on measured results as they arrive: a log-space performance surrogate and a `LaplaceFeasibility` binary classifier trained on feasible vs. `Infeasible("reason")` outcomes (`EIC = EI * P_smooth(feasible)`). Laplace smoothing steers search away from register spills, LDS overflows, compile failures, and verification mismatches while keeping high-performing boundary regions reachable.
+SALBO fits two Random Forests on measured results as they arrive: a log-space performance surrogate (including infeasible points at a conservative 5x penalty so trees learn spill cliffs directly) and a `LaplaceFeasibility` binary classifier trained on feasible vs. `Infeasible("reason")` outcomes (`EIC = EI * P_smooth(feasible)`). Both models prune zero-variance columns and adapt `max_features` automatically (`"sqrt"` up to 64 active columns, `0.5` on wider high-dimensional spaces).
 
-For candidate search, `AutoSearch` evaluates every unseen config directly when `<= 4,000` remain (`ExactSearch`) and switches to a CPU-side evolutionary search (`SAEASearch`: diverse elites, crossover/mutation, random immigrants) on larger spaces so disjoint performance basins stay alive. `PortfolioEI` supports single generalists (`mode="mean"`), multi-config portfolios (`mode="max"`), worst-case ratios (`mode="min"`), multi-context `(M, N, K)` tuning (`ask_multi_context`), and cost-aware acquisition (`EI / cost`).
+For candidate generation, `AutoSearch` evaluates every unseen config directly when `<= 4,000` remain (`ExactSearch`) and otherwise scores a one-shot candidate pool built from `LinkageEDA` (Miller-Madow bias-corrected pairwise Symmetric Uncertainty blocks, closed-form coordinate-factored projection on numeric-vector `ChoiceParam`s, and default-centered shrinkage priors on high-dimensional spaces), 1-coordinate and iso-product 2-coordinate incumbent neighbors, and stratified random immigrants. Parallel batches (`n > 1`) use hallucination-free Thompson tree sampling (`BatchSelector(strategy="thompson")`). `PortfolioEI` supports single generalists (`mode="mean"`), multi-config portfolios (`mode="max"`), worst-case ratios (`mode="min"`), multi-context `(M, N, K)` tuning (`ask_multi_context`), and cost-aware acquisition (`EI / cost`).
 
 ### Comparison with Other Methods
 
@@ -34,24 +34,26 @@ For tiny spaces with fewer than ~100 cheap configs, an exhaustive sweep is still
 
 | Module | Role |
 |---|---|
-| `salbo.space` | `IntParam`, `FloatParam`, `ChoiceParam`, `CompoundParam`, `SearchSpace` (`from_dict`), `FinitePool` |
-| `salbo.encoding` | `MixedEncoder` (numeric, log2, one-hot, recursive `CompoundParam` unpacking, context features) |
-| `salbo.surrogate` | `RandomForestSurrogate` (scalar, per-component, multi-output), `LaplaceFeasibility`, `Infeasible` |
+| `salbo.space` | `IntParam`, `FloatParam`, `ChoiceParam` (with numeric-vector iso-product neighbors and coordinate-box crossover), `CompoundParam`, `SearchSpace` (`from_dict`, `defaults`), `FinitePool` |
+| `salbo.encoding` | `MixedEncoder` (cached numeric/log2/small-int one-hot, `seq_num`, recursive `CompoundParam` unpacking, context features) |
+| `salbo.eda` | `LinkageEDA` (Miller-Madow bias-corrected MI linkage, coordinate-factored vector projection, default-prior shrinkage), `soft_elite_weights` |
+| `salbo.surrogate` | `RandomForestSurrogate` (adaptive `max_features`, zero-variance pruning, penalized-infeasible support), `LaplaceFeasibility`, `Infeasible` |
 | `salbo.acquisition` | `ExpectedImprovement`, `PortfolioEI(mode="max" \| "mean" \| "min", cost_fn=...)` |
-| `salbo.search` | `ExactSearch`, `SAEASearch`, `AutoSearch` |
-| `salbo.batch` | `BatchSelector` (`auto` / `constant_liar` / `thompson`) and pending dedup |
+| `salbo.search` | `ExactSearch`, `SAEASearch` (1-shot `LinkageEDA` + incumbent neighbors + immigrants), `AutoSearch` |
+| `salbo.batch` | `BatchSelector` (`thompson` / `auto`) and pending dedup |
 | `salbo.store` | `JsonlStore` atomic append and resume |
-| `salbo.optimizer` | `Optimizer` (`ask`, `ask_multi_context`, `tell`, `run`, `predict`, `best`, `best_per_context`, `summary`) |
+| `salbo.optimizer` | `Optimizer` (`ask`, `ask_multi_context`, `tell`, `run`, `predict`, `best`, `best_per_context`, `parameter_importances`, `summary`) |
 | `salbo.cli` | Zero-Python `salbo run` and stateless JSON CLI (`salbo ask / tell / status`) |
 
 | Component | Key Arguments (Defaults) |
 |---|---|
 | `Optimizer` | `minimize=True`, `n_init=None` (auto `8..20`), `min_feasible_for_model=3`, `seed=0` |
-| `RandomForestSurrogate` | `n_estimators=100`, `min_samples_leaf=2`, `max_features="sqrt"`, `log_transform=True`, `per_output_threshold=8`, `n_jobs=1` |
-| `LaplaceFeasibility` | `n_estimators=100`, `min_samples_leaf=2`, `max_features="sqrt"`, `prior=1.0`, `n_jobs=1` |
+| `RandomForestSurrogate` | `n_estimators=64`, `min_samples_leaf=1`, `min_samples_split=3`, `max_features="auto"`, `log_transform=True`, `per_output_threshold=8`, `n_jobs=1` |
+| `LaplaceFeasibility` | `n_estimators=64`, `min_samples_leaf=1`, `max_features="auto"`, `prior=1.0`, `n_jobs=1` |
+| `LinkageEDA` | `beta=4.0`, `alpha=0.5`, `su_floor=0.10`, `group_cap=4`, `max_block_cells=256`, `min_link_samples=12` |
 | `PortfolioEI` | `xi=0.01`, `mode="max" \| "mean" \| "min"`, `cost_fn=None` |
-| `AutoSearch` / `SAEASearch` | `exact_threshold=4000`, `pop_size=256`, `n_gens=2`, `mut_rate=0.15`, `cx_rate=0.7`, `tournament_k=3`, `random_pool=64` |
-| `BatchSelector` | `strategy="auto" \| "constant_liar" \| "thompson"`, `liar="mean" \| "worst"`, `kb_max_batch=8` |
+| `AutoSearch` / `SAEASearch` | `exact_threshold=4000`, `pop_size=256`, `n_gens=2`, `mut_rate=0.15`, `cx_rate=0.7`, `random_pool=64` |
+| `BatchSelector` | `strategy="thompson" \| "auto"`, `explore_frac=0.125` |
 
 ## Building the Project
 
@@ -196,7 +198,7 @@ pairs = opt.ask_multi_context(shapes, n=8, max_per_context=2)
 
 ### Unit Tests
 
-All 21 module and workflow tests run on CPU:
+All 35 module, mathematical-contract, and workflow tests run on CPU:
 
 ```bash
 pytest -q

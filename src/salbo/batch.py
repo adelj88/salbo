@@ -1,4 +1,4 @@
-"""Batch selection strategies for ask(n > 1) and async pending evaluations."""
+"""Batch selection configuration for ask(n > 1) and async pending evaluations."""
 
 from __future__ import annotations
 
@@ -6,36 +6,28 @@ from typing import Literal
 
 
 class BatchSelector:
-    """Configuration for selecting diverse batches of size n > 1.
+    """Configuration for selecting diverse batches of size n > 1 via parallel Thompson sampling.
 
-    - strategy="auto": uses Kriging Believer / Constant Liar for small batches (n <= kb_max_batch)
-      and fast Thompson tree-sampling for larger batches (e.g. n = 32..64).
-    - strategy="constant_liar": sequentially adds fantasy observations (predicted mean when
-      liar="mean" [Kriging Believer], or worst observed loss when liar="worst") and refits.
-    - strategy="thompson": draws one RF tree per batch slot to select diverse high-performing
-      candidates in O(1) surrogate fits.
+    - Slot 0 selects the exact EIC argmax; remaining exploitation slots draw distinct trees from
+      the fitted Random Forest (zero hallucinated labels or fantasy refits) with farthest-point
+      tie-breaking across constant leaves.
+    - `explore_frac` reserves a small feasibility-weighted random exploration slice in batches
+      with `n >= 4` so search cannot collapse onto a single basin.
     """
 
     def __init__(
         self,
         *,
-        strategy: Literal["auto", "constant_liar", "thompson"] = "auto",
-        liar: Literal["mean", "worst"] = "mean",
-        kb_max_batch: int = 8,
+        strategy: Literal["auto", "thompson"] = "thompson",
         explore_frac: float = 0.125,
     ) -> None:
-        if strategy not in ("auto", "constant_liar", "thompson"):
-            raise ValueError(f"Unknown batch strategy: {strategy!r}")
-        if liar not in ("mean", "worst"):
-            raise ValueError(f"Unknown liar value: {liar!r}")
+        if strategy not in ("auto", "thompson"):
+            raise ValueError(f"Unknown batch strategy: {strategy!r} (use 'thompson' or 'auto')")
         if not (0.0 <= float(explore_frac) <= 0.5):
             raise ValueError(f"explore_frac must be in [0.0, 0.5], got {explore_frac!r}")
         self.strategy = strategy
-        self.liar = liar
-        self.kb_max_batch = int(kb_max_batch)
         self.explore_frac = float(explore_frac)
 
-    def resolve(self, batch_size: int) -> Literal["constant_liar", "thompson"]:
-        if self.strategy != "auto":
-            return self.strategy
-        return "constant_liar" if batch_size <= self.kb_max_batch else "thompson"
+    def resolve(self, batch_size: int) -> Literal["thompson"]:
+        del batch_size
+        return "thompson"

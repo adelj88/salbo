@@ -2,6 +2,7 @@
 
 from .acquisition import ExpectedImprovement, PortfolioEI
 from .batch import BatchSelector
+from .eda import LinkageEDA, soft_elite_weights
 from .encoding import MixedEncoder
 from .optimizer import Optimizer
 from .search import AutoSearch, CandidateSearch, ExactSearch, SAEASearch
@@ -43,6 +44,7 @@ __all__ = [
     "IntParam",
     "JsonlStore",
     "LaplaceFeasibility",
+    "LinkageEDA",
     "MixedEncoder",
     "Observation",
     "Optimizer",

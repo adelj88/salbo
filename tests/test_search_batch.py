@@ -8,6 +8,7 @@ import numpy as np
 
 from salbo import (
     BatchSelector,
+    ChoiceParam,
     ExactSearch,
     FinitePool,
     Infeasible,
@@ -17,6 +18,7 @@ from salbo import (
     SearchSpace,
     canonical_key,
 )
+from salbo.search import active_subspace_log_ratio, sample_sparse_mtpe
 
 
 def test_exact_search_argmax_uniform_tie_breaking_and_exhaustion() -> None:
@@ -77,11 +79,11 @@ def test_saea_search_refines_high_dim_space_and_respects_lazy_validation() -> No
     assert saea.propose(dead, lambda cfgs: np.ones(len(cfgs)), n_return=2, exclude=set(), elites=[], rng=rng) == []
 
 
-def test_batch_strategies_constant_liar_and_thompson_enforce_diversity_and_escape() -> None:
+def test_batch_thompson_and_async_pending_enforce_diversity_without_fantasies() -> None:
     pool = [{"a": a, "b": b, "c": c} for a in range(6) for b in range(6) for c in range(4)]
     space = FinitePool(pool)
 
-    for strategy in ("constant_liar", "thompson"):
+    for strategy in ("thompson", "auto"):
         opt = Optimizer(
             space,
             minimize=True,
@@ -99,4 +101,53 @@ def test_batch_strategies_constant_liar_and_thompson_enforce_diversity_and_escap
         keys = [canonical_key(c) for c in batch]
         assert len(set(keys)) == 8
         assert set(keys).isdisjoint({canonical_key(c) for c in init_cfgs})
+        # Exploration slice should include diversity across multiple `a` values.
         assert len({c["a"] for c in batch}) >= 3
+
+        # Async 1-in, 1-out call while pending items are in flight must avoid pending duplicates
+        # and must not refit the surrogate with hallucinated fantasy labels.
+        fit_before = opt._fit_step
+        async_next = opt.ask(1)
+        assert len(async_next) == 1
+        assert canonical_key(async_next[0]) not in set(keys)
+        assert opt._fit_step == fit_before
+
+
+def test_sparse_mtpe_active_subspace_ratio_and_co_split_coupling() -> None:
+    """Active-subspace l(x)/g(x) preserves bimodal basins under 38 noise knobs & co-mutates coupled pairs."""
+    params = [ChoiceParam("a", [0, 1, 2, 3]), ChoiceParam("b", [0, 1, 2, 3])] + [
+        ChoiceParam(f"n{i}", [0, 1, 2]) for i in range(38)
+    ]
+    space = SearchSpace(params, defaults={f"n{i}": 0 for i in range(38)})
+    rng = np.random.default_rng(42)
+
+    # Bimodal good set: (a=0, b=0) and (a=3, b=3); bad set: middle values (1, 2).
+    good = []
+    for i in range(24):
+        cfg = {f"n{j}": int(rng.integers(3)) for j in range(38)}
+        cfg["a"], cfg["b"] = (0, 0) if i % 2 == 0 else (3, 3)
+        good.append(cfg)
+    bad = []
+    for _ in range(48):
+        cfg = {f"n{j}": int(rng.integers(3)) for j in range(38)}
+        cfg["a"], cfg["b"] = int(rng.choice([1, 2])), int(rng.choice([1, 2]))
+        bad.append(cfg)
+
+    weights = {"a": 10.0, "b": 10.0, **{f"n{j}": 0.05 for j in range(38)}}
+    test_cands = [
+        {"a": 0, "b": 0, **{f"n{j}": 1 for j in range(38)}},  # mode 1
+        {"a": 3, "b": 3, **{f"n{j}": 2 for j in range(38)}},  # mode 2
+        {"a": 1, "b": 2, **{f"n{j}": 0 for j in range(38)}},  # bad basin
+    ]
+    ratios = active_subspace_log_ratio(test_cands, space, good, bad, param_weights=weights, max_active_dims=4)
+    assert ratios[0] > ratios[2] + 1.0 and ratios[1] > ratios[2] + 1.0
+
+    # Co-split matrix coupling (0, 1) must significantly elevate simultaneous (a, b) perturbations.
+    co = np.zeros((40, 40), dtype=np.float64)
+    co[0, 1] = co[1, 0] = 100.0
+    base_good = [{"a": 0, "b": 0, **{f"n{j}": 0 for j in range(38)}}]
+    cands_coupled = sample_sparse_mtpe(
+        space, base_good, n_raw=200, n_keep=200, param_weights=weights, co_split=co, rng=rng
+    )
+    both_moved = sum(1 for c in cands_coupled if c["a"] != 0 and c["b"] != 0)
+    assert both_moved >= 40, f"Co-split failed to co-mutate coupled pair (a, b): {both_moved}/200"

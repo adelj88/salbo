@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Sequence
 
 import numpy as np
 
 from .acquisition import ExpectedImprovement, PortfolioEI
 from .batch import BatchSelector
+from .eda import LinkageEDA, soft_elite_weights
 from .encoding import MixedEncoder
-from .search import AutoSearch, CandidateSearch
-from .space import Config, SearchSpace, canonical_key
+from .search import AutoSearch, CandidateSearch, sample_sparse_mtpe
+from .space import Config, SearchSpace, canonical_key, canonical_value
 from .store import JsonlStore
 from .surrogate import (
     INFEASIBLE,
@@ -64,6 +66,7 @@ class Optimizer:
         self._fit_step = 0
         self._dirty = True
         self._feas_dirty = True
+        self._eda_cache: dict[tuple[int, tuple[Any, ...] | None], LinkageEDA] = {}
 
         self.observations: list[Observation] = []
         self._seen: set[tuple[Any, ...]] = set()
@@ -278,12 +281,10 @@ class Optimizer:
 
     def _fit_models(
         self,
-        extra_X: np.ndarray | None = None,
-        extra_Y: np.ndarray | None = None,
         *,
         refit_feasibility: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Fit feasibility classifier and regression surrogate on current observations (+ optional fantasy)."""
+        """Fit feasibility classifier and regression surrogate on real observations only."""
         self._fit_step += 1
         fit_seed = self.seed + 1009 * self._fit_step
 
@@ -299,15 +300,30 @@ class Optimizer:
         X_feas = X_all[feas_idx]
         Y_feas = np.stack([self.observations[i].loss for i in feas_idx], axis=0)  # type: ignore[arg-type]
 
-        if extra_X is not None and extra_Y is not None and extra_X.shape[0] > 0:
-            X_train = np.vstack([X_feas, extra_X])
-            Y_train = np.vstack([Y_feas, extra_Y])
+        # Include infeasible observations in the regression surrogate at a conservative penalty
+        # loss (matching 5x worst raw score on log scale) so the RF learns spill/failure cliffs
+        # directly alongside LaplaceFeasibility instead of extrapolating fast times into spills.
+        infeas_idx = [i for i, o in enumerate(self.observations) if not o.feasible]
+        if infeas_idx:
+            max_y = np.max(Y_feas, axis=0, keepdims=True)
+            if self.surrogate.log_transform:
+                penalty = max_y + math.log(5.0)
+            else:
+                span = np.maximum(np.ptp(Y_feas, axis=0, keepdims=True), 1.0)
+                penalty = max_y + 2.0 * span
+            X_train = np.vstack([X_feas, X_all[infeas_idx]])
+            Y_train = np.vstack([Y_feas, np.repeat(penalty, len(infeas_idx), axis=0)])
         else:
             X_train, Y_train = X_feas, Y_feas
 
-        self.surrogate.fit(X_train, Y_train, seed=fit_seed)
-        if extra_X is None:
-            self._dirty = False
+        ctx_cols = self.encoder.context_col_indices
+        self.surrogate.fit(
+            X_train,
+            Y_train,
+            seed=fit_seed,
+            context_col_indices=ctx_cols if ctx_cols else None,
+        )
+        self._dirty = False
         return X_feas, Y_feas
 
     def predict(
@@ -338,6 +354,102 @@ class Optimizer:
         if self._dirty or not self.surrogate._models:
             self._fit_models()
         return self.surrogate.feature_importances(self.encoder.feature_names)
+
+    def parameter_importances(self) -> list[tuple[str, float]]:
+        """Aggregate surrogate feature importances back to search-space parameter names."""
+        raw = self.feature_importances()
+        if not raw:
+            return []
+        param_names = set(self.space.names)
+        agg: dict[str, float] = {name: 0.0 for name in param_names}
+        for feat_name, val in raw:
+            if feat_name.startswith("ctx."):
+                continue
+            # Encoded names are `name`, `name[idx]`, `name=cat`, or `name.sub...`.
+            base = feat_name.split("[", 1)[0].split("=", 1)[0].split(".", 1)[0]
+            if base in agg:
+                agg[base] += float(val)
+        total = sum(agg.values())
+        if total > 0.0:
+            agg = {k: v / total for k, v in agg.items()}
+        return sorted(agg.items(), key=lambda kv: kv[1], reverse=True)
+
+    def _unexplored_param_values(self) -> tuple[dict[str, list[Any]], dict[str, list[Any]]]:
+        """Return `(zero_var_map, partial_small_map)` mapping parameter names -> unseen values."""
+        feas = self.feasible_observations
+        if not feas:
+            return {}, {}
+        zero_var: dict[str, list[Any]] = {}
+        partial_small: dict[str, list[Any]] = {}
+        for p in self.space.params:
+            dvals = p.discrete_values()
+            if dvals is not None and len(dvals) <= 1:
+                continue
+            seen_vals = {canonical_value(o.config.get(p.name)) for o in feas}
+            if len(seen_vals) <= 1:
+                unseen = (
+                    [v for v in dvals if canonical_value(v) not in seen_vals]
+                    if dvals is not None
+                    else []
+                )
+                zero_var[p.name] = unseen
+            elif dvals is not None and len(dvals) <= 4 and len(seen_vals) < len(dvals):
+                partial_small[p.name] = [v for v in dvals if canonical_value(v) not in seen_vals]
+        return zero_var, partial_small
+
+    def _unexplored_param_names(self) -> list[str]:
+        """Return parameter names needing exploration (zero-variance first, then unseen small-discrete levels)."""
+        zero_var, partial_small = self._unexplored_param_values()
+        return list(zero_var.keys()) if zero_var else list(partial_small.keys())
+
+    def _param_mutation_weights(self) -> dict[str, float] | None:
+        """Blend surrogate importance (80%) + uniform floor (20%), boosting untested knobs."""
+        n_params = len(self.space.params)
+        if n_params <= 1 or not self.surrogate._models:
+            return None
+        imps = dict(self.parameter_importances())
+        if not imps:
+            return None
+        unexplored = set(self._unexplored_param_names())
+        floor = 0.20 / float(n_params)
+        unexplored_boost = 2.0 / float(n_params)
+        weights: dict[str, float] = {}
+        for name in self.space.names:
+            w = 0.80 * float(imps.get(name, 0.0)) + floor
+            if name in unexplored:
+                w = max(w, unexplored_boost)
+            weights[name] = w
+        return weights
+
+    def _co_split_matrix(self) -> np.ndarray | None:
+        """Return pairwise tree co-split coupling matrix from the fitted surrogate."""
+        if not self.surrogate._models or len(self.space.params) <= 1:
+            return None
+        return self.surrogate.co_split_matrix(
+            self.encoder.col_to_param_index,
+            len(self.space.params),
+        )
+
+    def _split_good_bad_configs(
+        self,
+        elites: Sequence[Config],
+        context: dict[str, Any] | None = None,
+    ) -> tuple[list[Config], list[Config]]:
+        """Partition observed configs into top-gamma good elites vs bad/infeasible (c-TPE)."""
+        n_el = len(elites)
+        if n_el == 0:
+            return [], []
+        n_good = max(2, min(n_el, max(8, int(round(0.25 * n_el)))))
+        good = list(elites[:n_good])
+        good_keys = {canonical_key(c) for c in good}
+        bad: list[Config] = list(elites[n_good:])
+        target_ck = canonical_key({}, context) if context is not None else None
+        for obs in self.observations:
+            if not obs.feasible:
+                if target_ck is None or obs.context is None or canonical_key({}, obs.context) == target_ck:
+                    if canonical_key(obs.config) not in good_keys:
+                        bad.append(obs.config)
+        return good, bad
 
     def summary(self, *, top_k_features: int = 8) -> dict[str, Any]:
         """Return a JSON-serializable summary of current optimization progress."""
@@ -447,27 +559,8 @@ class Optimizer:
             self._mark_pending(picked, context)
             return picked
 
-        pending_cfgs = [cfg for cfg, _ in self._pending.values()]
-        pending_ctxs = [ctx for _, ctx in self._pending.values()]
-        X_feas, Y_feas = self._fit_models(refit_feasibility=self._feas_dirty)
-        fantasy_X_list: list[np.ndarray] = []
-        fantasy_Y_list: list[np.ndarray] = []
-
-        if pending_cfgs:
-            X_pend = self.encoder.transform(pending_cfgs, pending_ctxs)
-            mu_pend, _ = self.surrogate.predict(X_pend)
-            if self.batch.liar == "worst":
-                worst_y = np.max(Y_feas, axis=0, keepdims=True)
-                y_pend = np.repeat(worst_y, X_pend.shape[0], axis=0)
-            else:
-                y_pend = mu_pend
-            fantasy_X_list.append(X_pend)
-            fantasy_Y_list.append(y_pend)
-            self._fit_models(
-                np.vstack(fantasy_X_list),
-                np.vstack(fantasy_Y_list),
-                refit_feasibility=False,
-            )
+        if self._dirty or not self.surrogate._models:
+            self._fit_models(refit_feasibility=self._feas_dirty)
 
         best_loss = self._incumbent_loss(context)
         best_scalar_val = self._incumbent_worst_gap(best_loss, context)
@@ -484,30 +577,59 @@ class Optimizer:
             self._mark_pending(picked, context)
             return picked
 
-        strategy = self.batch.resolve(n)
-        if strategy == "constant_liar":
-            picked = self._ask_constant_liar(
-                n=n,
-                excluded=excluded,
-                elites=elites,
-                best_loss=best_loss,
-                best_scalar=best_scalar_val,
-                context=context,
-                Y_feas=Y_feas,
-                fantasy_X_list=fantasy_X_list,
-                fantasy_Y_list=fantasy_Y_list,
-            )
-        else:
-            picked = self._ask_thompson(
-                n=n,
-                excluded=excluded,
-                elites=elites,
-                best_loss=best_loss,
-                context=context,
-            )
+        # For n > 1 synchronous batches, use parallel Thompson sampling on the real unfantasized
+        # forest (zero hallucinated labels).
+        picked = self._ask_thompson(
+            n=n,
+            excluded=excluded,
+            elites=elites,
+            best_loss=best_loss,
+            context=context,
+        )
 
         self._mark_pending(picked, context)
         return picked
+
+    def _fit_eda(self, context: dict[str, Any] | None = None) -> LinkageEDA | None:
+        """Fit (or fetch cached) population-free bias-corrected MI-EDA model over feasible archive."""
+        ctx_key = canonical_key({}, context) if context is not None else None
+        cache_key = (len(self.observations), ctx_key)
+        cached = self._eda_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        feas = self.feasible_observations
+        if not feas:
+            return None
+
+        if context is not None:
+            matching = [
+                o for o in feas if o.context is not None and canonical_key({}, o.context) == ctx_key
+            ]
+            # Use context-specific archive once enough feasible samples exist, else global transfer.
+            pool = matching if len(matching) >= 12 else feas
+            use_ctx_keys = (
+                [canonical_key({}, o.context) for o in pool]
+                if (pool is feas and any(o.context is not None for o in pool))
+                else None
+            )
+        else:
+            pool = feas
+            use_ctx_keys = (
+                [canonical_key({}, o.context) for o in pool]
+                if any(o.context is not None for o in pool)
+                else None
+            )
+
+        cfgs = [o.config for o in pool]
+        losses = np.stack([o.loss for o in pool], axis=0)  # type: ignore[arg-type]
+        acq_mode = str(getattr(self.acquisition, "mode", "mean"))
+        weights = soft_elite_weights(losses, context_keys=use_ctx_keys, mode=acq_mode)
+        eda = LinkageEDA().fit(self.space, cfgs, weights)
+        if len(self._eda_cache) > 64:
+            self._eda_cache.clear()
+        self._eda_cache[cache_key] = eda
+        return eda
 
     def _propose_one(
         self,
@@ -539,83 +661,10 @@ class Optimizer:
             exclude=excluded,
             elites=elites,
             rng=self._rng,
+            eda=self._fit_eda(context),
+            priority_params=self._unexplored_param_names(),
         )
         return [ranked[0][0]] if ranked else []
-
-    def _ask_constant_liar(
-        self,
-        *,
-        n: int,
-        excluded: set[tuple[Any, ...]],
-        elites: Sequence[Config],
-        best_loss: np.ndarray,
-        best_scalar: float,
-        context: dict[str, Any] | None,
-        Y_feas: np.ndarray,
-        fantasy_X_list: list[np.ndarray],
-        fantasy_Y_list: list[np.ndarray],
-    ) -> list[Config]:
-        picked: list[Config] = []
-        local_excluded = set(excluded)
-        worst_y = np.max(Y_feas, axis=0, keepdims=True)
-        # SMAC3 interleaved RandomDesign: reserve a small feasibility-weighted exploration slice
-        # in multi-slot batches (e.g. 1/8 when explore_frac=0.125) to guarantee basin escape.
-        n_explore = (
-            min(n - 1, int(round(n * self.batch.explore_frac)))
-            if n >= 4 and self.batch.explore_frac > 0.0
-            else 0
-        )
-        n_eic = n - n_explore
-
-        for slot in range(n_eic):
-            one = self._propose_one(
-                excluded=local_excluded,
-                elites=elites,
-                best_loss=best_loss,
-                best_scalar=best_scalar,
-                context=context,
-            )
-            if not one:
-                break
-            cfg = one[0]
-            picked.append(cfg)
-            local_excluded.add(canonical_key(cfg))
-            if slot + 1 < n_eic:
-                ctxs = [context] if context is not None else None
-                X_new = self.encoder.transform([cfg], ctxs)
-                if self.batch.liar == "worst":
-                    Y_new = worst_y
-                else:
-                    Y_new, _ = self.surrogate.predict(X_new)
-                fantasy_X_list.append(X_new)
-                fantasy_Y_list.append(Y_new)
-                self._fit_models(
-                    np.vstack(fantasy_X_list),
-                    np.vstack(fantasy_Y_list),
-                    refit_feasibility=False,
-                )
-
-        if n_explore > 0 and len(picked) < n:
-            need = n - len(picked)
-            raw_pool = self.space.sample_stratified(
-                max(need * 16, 48), self._rng, exclude=local_excluded, validate=False
-            )
-            if raw_pool:
-                ctxs = [context] * len(raw_pool) if context is not None else None
-                p_feas = np.maximum(
-                    self.feasibility.predict_proba(self.encoder.transform(raw_pool, ctxs)),
-                    1e-6,
-                )
-                probs = p_feas / np.sum(p_feas)
-                order = self._rng.choice(len(raw_pool), size=len(raw_pool), replace=False, p=probs)
-                for i in order:
-                    cfg = raw_pool[int(i)]
-                    if self.space.is_valid(cfg):
-                        picked.append(cfg)
-                        local_excluded.add(canonical_key(cfg))
-                        if len(picked) >= n:
-                            break
-        return picked
 
     def _ask_thompson(
         self,
@@ -625,8 +674,9 @@ class Optimizer:
         elites: Sequence[Config],
         best_loss: np.ndarray,
         context: dict[str, Any] | None,
+        force_tree_draw: bool = False,
     ) -> list[Config]:
-        """Fast O(1)-fit batch selection: EIC candidate pool + per-slot random RF tree draws."""
+        """O(1)-fit parallel/async selection: MI-EDA candidate pool + real RF tree draws."""
         pool_target = max(n * 6, 192)
 
         def eic_score_fn(cfgs: Sequence[Config]) -> np.ndarray:
@@ -649,11 +699,13 @@ class Optimizer:
             exclude=excluded,
             elites=elites,
             rng=self._rng,
+            eda=self._fit_eda(context),
+            priority_params=self._unexplored_param_names(),
         )
         if not ranked:
             return []
         pool = [c for c, _ in ranked]
-        if len(pool) <= n:
+        if len(pool) <= n and not force_tree_draw:
             return pool
 
         ctxs = [context] * len(pool) if context is not None else None
@@ -685,12 +737,18 @@ class Optimizer:
         span = np.where(span > 1e-12, span, 1.0)
         X_norm = (X_pool - np.min(X_pool, axis=0)) / span
 
-        chosen_indices = [0]
         available = np.ones(len(pool), dtype=bool)
-        available[0] = False
-        min_dist = np.linalg.norm(X_norm - X_norm[0], axis=1)
+        if force_tree_draw:
+            chosen_indices: list[int] = []
+            min_dist = np.zeros(len(pool), dtype=np.float64)
+            start_slot = 0
+        else:
+            chosen_indices = [0]
+            available[0] = False
+            min_dist = np.linalg.norm(X_norm - X_norm[0], axis=1)
+            start_slot = 1
 
-        for slot in range(1, n_exploit):
+        for slot in range(start_slot, n_exploit):
             if not np.any(available):
                 break
             t_idx = int(self._rng.integers(n_trees))
@@ -716,7 +774,7 @@ class Optimizer:
             available[best_i] = False
             chosen_indices.append(best_i)
             dists = np.linalg.norm(X_norm - X_norm[best_i], axis=1)
-            min_dist = np.minimum(min_dist, dists)
+            min_dist = dists if len(chosen_indices) == 1 else np.minimum(min_dist, dists)
 
         picked = [pool[i] for i in chosen_indices]
         if n_explore > 0:
@@ -870,6 +928,9 @@ class Optimizer:
 
         enumerated = self.space.enumerate(max_size=4000)
         global_elites = self._sorted_elites(None)
+        global_eda = self._fit_eda(None)
+        unexplored = self._unexplored_param_names()
+        neighbor_cap = 16 if len(self.space.params) > 24 else None
 
         for ctx in contexts:
             excluded = self._excluded_for_context(ctx)
@@ -892,30 +953,65 @@ class Optimizer:
             else:
                 elites = self._sorted_elites(ctx) or global_elites
                 if elites:
-                    # Include 1-coordinate local neighbors of the incumbent so high-cardinality
-                    # knobs (e.g. MatrixInstruction tiles) are systematically scored alongside
-                    # the best known pipeline parameters instead of relying on random mutation luck.
-                    for nb in self.space.local_neighbors(elites[0], self._rng):
+                    # 1. 1-coordinate (+ iso-product 2-coord) local neighbors of incumbent,
+                    # prioritizing any untested knob (no raw CART importance trap feedback).
+                    for nb in self.space.local_neighbors(
+                        elites[0],
+                        self._rng,
+                        priority_params=unexplored,
+                        max_total=neighbor_cap,
+                    ):
                         ck_c = canonical_key(nb)
                         if ck_c not in local_seen and self.space.passes_pre_filter(nb):
                             local_seen.add(ck_c)
                             unseen.append(nb)
-                n_mut = max(8, candidates_per_context // 2)
-                if elites:
-                    top_k = elites[: min(16, len(elites))]
-                    for _ in range(n_mut):
-                        p1 = top_k[int(self._rng.integers(len(top_k)))]
-                        if len(top_k) >= 2 and self._rng.random() < 0.6:
-                            p2 = top_k[int(self._rng.integers(len(top_k)))]
-                            cand = self.space.crossover(p1, p2, self._rng)
-                        else:
-                            cand = dict(p1)
-                        cand = self.space.mutate(cand, self._rng, 0.18)
+
+                # 2. Population-free bias-corrected MI-EDA generative proposals (coordinate-factored
+                # on numeric vectors, using per-context archive once >= 12 feasible evals exist).
+                ctx_eda = self._fit_eda(ctx) or global_eda
+                if ctx_eda is not None:
+                    n_eda = min(16, max(8, candidates_per_context // 3))
+                    for cand in ctx_eda.sample(n_eda, self._rng, exclude=local_seen, validate=False):
                         ck_c = canonical_key(cand)
-                        if ck_c not in local_seen and self.space.passes_pre_filter(cand):
+                        if ck_c not in local_seen:
                             local_seen.add(ck_c)
                             unseen.append(cand)
-                n_rand = max(8, candidates_per_context - n_mut)
+                    if elites:
+                        top_k = elites[: min(16, len(elites))]
+                        for _ in range(8):
+                            p1 = top_k[int(self._rng.integers(len(top_k)))]
+                            if len(top_k) >= 2 and self._rng.random() < 0.7:
+                                p2 = top_k[int(self._rng.integers(len(top_k)))]
+                                cand = self.space.crossover(p1, p2, self._rng, blocks=ctx_eda.blocks)
+                            else:
+                                cand = {k: (dict(v) if isinstance(v, dict) else v) for k, v in p1.items()}
+                            cand = self.space.mutate(cand, self._rng, 0.15)
+                            ck_c = canonical_key(cand)
+                            if ck_c not in local_seen and self.space.passes_pre_filter(cand):
+                                local_seen.add(ck_c)
+                                unseen.append(cand)
+                elif elites:
+                    good_c, bad_c = self._split_good_bad_configs(elites, ctx)
+                    if not bad_c and global_elites:
+                        _, bad_c = self._split_good_bad_configs(global_elites, None)
+                    n_mtpe = min(16, max(8, candidates_per_context // 3))
+                    for cand in sample_sparse_mtpe(
+                        self.space,
+                        good_c,
+                        bad_configs=bad_c,
+                        n_raw=max(n_mtpe * 4, 64),
+                        n_keep=n_mtpe,
+                        exclude=local_seen,
+                        param_weights=self._param_mutation_weights(),
+                        co_split=self._co_split_matrix(),
+                        rng=self._rng,
+                    ):
+                        ck_c = canonical_key(cand)
+                        if ck_c not in local_seen:
+                            local_seen.add(ck_c)
+                            unseen.append(cand)
+
+                n_rand = 4
                 fresh = self.space.sample_stratified(
                     n_rand, self._rng, exclude=local_seen, validate=False
                 )
@@ -973,6 +1069,7 @@ class Optimizer:
         if self.batch.explore_frac > 0.0 and n >= 4:
             n_discover = max(1, int(round(n * self.batch.explore_frac)))
             n_discover = min(n_discover, n - 1)
+        zero_var_map, partial_small_map = self._unexplored_param_values()
         n_rand_explore = 1 if n_discover >= 2 else (1 if (n_discover == 1 and self._rng.random() < 0.5) else 0)
         n_model_discover = n_discover - n_rand_explore
         n_joint = n - n_discover
@@ -1026,20 +1123,40 @@ class Optimizer:
                 if len(chosen) >= target_after_model:
                     break
 
-        # 3. Genuine stratified random exploration slots (unweighted by surrogate/feasibility
-        # so early false-negative spill beliefs can always be corrected).
+        # 3. Genuine exploration slots: probe any zero-variance/untested knob directly on an
+        # elite first (breaking tree blindness to constant knobs), else stratified random.
         if n_rand_explore > 0 and len(chosen) < n:
             known_cfgs = set(cached_by_key.keys()) | unseen_cfg_chosen
             known_cfgs |= {canonical_key(o.config) for o in self.observations}
-            rand_cands = self.space.sample_stratified(
-                max(n_rand_explore * 8, 24),
-                self._rng,
-                exclude=known_cfgs,
-                validate=False,
+            explore_cands: list[Config] = []
+            if unexplored and global_elites:
+                unseen_map = zero_var_map if zero_var_map else partial_small_map
+                base = global_elites[0]
+                for pname in self._rng.permutation(unexplored):
+                    p = self.space[str(pname)]
+                    cand = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
+                    unseen_vals = unseen_map.get(p.name)
+                    if unseen_vals:
+                        pick_v = unseen_vals[int(self._rng.integers(len(unseen_vals)))]
+                        cand[p.name] = dict(pick_v) if isinstance(pick_v, dict) else pick_v
+                    else:
+                        cand[p.name] = p.mutate(cand[p.name], self._rng)
+                    ck_cand = canonical_key(cand)
+                    if ck_cand not in known_cfgs and self.space.passes_pre_filter(cand):
+                        explore_cands.append(cand)
+                        if len(explore_cands) >= n_rand_explore * 4:
+                            break
+            explore_cands.extend(
+                self.space.sample_stratified(
+                    max(n_rand_explore * 8, 24),
+                    self._rng,
+                    exclude=known_cfgs,
+                    validate=False,
+                )
             )
             ctx_perm = [contexts[int(i)] for i in self._rng.permutation(len(contexts))]
             ctx_pos = 0
-            for cand in rand_cands:
+            for cand in explore_cands:
                 if len(chosen) >= n:
                     break
                 for _ in range(len(ctx_perm)):
