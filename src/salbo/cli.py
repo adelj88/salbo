@@ -77,9 +77,7 @@ def _build_optimizer(args: argparse.Namespace) -> Optimizer:
     acquisition = PortfolioEI(xi=args.xi, mode=args.mode)
     search = AutoSearch(
         exact_threshold=args.exact_threshold,
-        pop_size=args.pop_size,
-        n_gens=args.n_gens,
-        mut_rate=args.mut_rate,
+        pool_size=args.pool_size,
     )
     batch = BatchSelector(strategy=args.batch_strategy)
     store = JsonlStore(args.log)
@@ -111,10 +109,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-log-transform", action="store_true")
     parser.add_argument("--xi", type=float, default=0.01)
     parser.add_argument("--exact-threshold", type=int, default=4000)
-    parser.add_argument("--pop-size", type=int, default=256)
-    parser.add_argument("--n-gens", type=int, default=2)
-    parser.add_argument("--mut-rate", type=float, default=0.15)
-    parser.add_argument("--batch-strategy", default="auto", choices=["auto", "constant_liar", "thompson"])
+    parser.add_argument("--pool-size", type=int, default=384)
+    parser.add_argument("--batch-strategy", default="auto", choices=["auto", "thompson"])
     parser.add_argument("--n-init", type=int, default=None)
     parser.add_argument("--n-jobs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
@@ -203,9 +199,7 @@ def _run_from_spec(spec_path: str | Path, budget_override: int | None = None) ->
         acquisition=PortfolioEI(xi=float(spec.get("xi", 0.01)), mode=str(spec.get("mode", "max"))),
         search=AutoSearch(
             exact_threshold=int(spec.get("exact_threshold", 4000)),
-            pop_size=int(spec.get("pop_size", 256)),
-            n_gens=int(spec.get("n_gens", 2)),
-            mut_rate=float(spec.get("mut_rate", 0.15)),
+            pool_size=int(spec.get("pool_size", 384)),
         ),
         batch=BatchSelector(strategy=str(spec.get("batch_strategy", "auto"))),
         store=store,

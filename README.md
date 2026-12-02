@@ -1,6 +1,6 @@
 # SALBO
 
-SALBO (Surrogate Ask-tell Laplace Bayesian Optimizer) is a small Python library built for GPU kernel optimization (tile sizes, wave/workgroup layouts, unroll depth, LDS/VGPR spill cliffs, and multi-shape GEMM tuning). It combines a penalized-infeasible Random Forest surrogate, Laplace-smoothed Expected Improvement with Constraints (EIC), population-free bias-corrected Mutual-Information EDA (`LinkageEDA`), and parallel Thompson sampling using only `numpy` and `scikit-learn`.
+SALBO (Surrogate Ask-tell Laplace Bayesian Optimizer) is a small Python library built for GPU kernel optimization (tile sizes, wave/workgroup layouts, unroll depth, LDS/VGPR spill cliffs, and multi-shape GEMM tuning). It combines a Random Forest surrogate, Laplace-smoothed Expected Improvement with Constraints (EIC), a real-fitness MAP-Elites / niche genetic archive (`NicheArchive`), and SCBO constrained Thompson sampling using only `numpy` and `scikit-learn`.
 
 Because there are no GPU, compiler, or framework dependencies inside `salbo`, you can plug in any GPU kernel binary, compiler schedule, Python callback, or agent loop without modifying the library.
 
@@ -15,9 +15,9 @@ This repository aims to:
 
 ## Overview
 
-SALBO fits two Random Forests on measured results as they arrive: a log-space performance surrogate (including infeasible points at a conservative 5x penalty so trees learn spill cliffs directly) and a `LaplaceFeasibility` binary classifier trained on feasible vs. `Infeasible("reason")` outcomes (`EIC = EI * P_smooth(feasible)`). Both models prune zero-variance columns and adapt `max_features` automatically (`"sqrt"` up to 64 active columns, `0.5` on wider high-dimensional spaces).
+SALBO fits two Random Forests on measured results as they arrive following exact Gardner/Gelbart EIC separation: a log-space performance surrogate fit strictly on feasible observations and an unweighted `LaplaceFeasibility` binary classifier trained on feasible vs. `Infeasible("reason")` outcomes (`EIC = EI * P_smooth(feasible)`). Both models prune zero-variance columns and adapt `max_features` automatically (`"sqrt"` up to 64 active columns, `0.5` on wider high-dimensional spaces).
 
-For candidate generation, `AutoSearch` evaluates every unseen config directly when `<= 4,000` remain (`ExactSearch`) and otherwise scores a one-shot candidate pool built from `LinkageEDA` (Miller-Madow bias-corrected pairwise Symmetric Uncertainty blocks, closed-form coordinate-factored projection on numeric-vector `ChoiceParam`s, and default-centered shrinkage priors on high-dimensional spaces), 1-coordinate and iso-product 2-coordinate incumbent neighbors, and stratified random immigrants. Parallel batches (`n > 1`) use hallucination-free Thompson tree sampling (`BatchSelector(strategy="thompson")`). `PortfolioEI` supports single generalists (`mode="mean"`), multi-config portfolios (`mode="max"`), worst-case ratios (`mode="min"`), multi-context `(M, N, K)` tuning (`ask_multi_context`), and cost-aware acquisition (`EI / cost`).
+For candidate generation, `AutoSearch` evaluates every unseen config directly when `<= 4,000` remain (`ExactSearch`) and otherwise generates a one-shot offspring pool from `NicheArchive` (dynamic 1D/2D MAP-Elites niches discovered from RF parameter importances, within-niche secondary-knob polish weighted by per-objective RF importances, cross-niche elite-context probing with coordinate-factored recombination on numeric-vector `ChoiceParam`s, incumbent neighbors, and stratified random immigrants). Parallel batches (`n > 1`) and multi-context discovery slots use hallucination-free SCBO constrained Thompson sampling (`BatchSelector(strategy="thompson")`). `PortfolioEI` supports single generalists (`mode="mean"`), multi-config portfolios (`mode="max"`), worst-case ratios (`mode="min"`), multi-context `(M, N, K)` tuning (`ask_multi_context`), and cost-aware acquisition (`EI / cost`).
 
 ### Comparison with Other Methods
 
@@ -36,10 +36,10 @@ For tiny spaces with fewer than ~100 cheap configs, an exhaustive sweep is still
 |---|---|
 | `salbo.space` | `IntParam`, `FloatParam`, `ChoiceParam` (with numeric-vector iso-product neighbors and coordinate-box crossover), `CompoundParam`, `SearchSpace` (`from_dict`, `defaults`), `FinitePool` |
 | `salbo.encoding` | `MixedEncoder` (cached numeric/log2/small-int one-hot, `seq_num`, recursive `CompoundParam` unpacking, context features) |
-| `salbo.eda` | `LinkageEDA` (Miller-Madow bias-corrected MI linkage, coordinate-factored vector projection, default-prior shrinkage), `soft_elite_weights` |
-| `salbo.surrogate` | `RandomForestSurrogate` (adaptive `max_features`, zero-variance pruning, penalized-infeasible support), `LaplaceFeasibility`, `Infeasible` |
+| `salbo.niche` | `NicheArchive` (dynamic 1D/2D MAP-Elites niches, per-objective secondary-knob polish, coordinate-factored vector recombination), `select_scbo_thompson_index` |
+| `salbo.surrogate` | `RandomForestSurrogate` (adaptive `max_features`, zero-variance pruning, per-output feature importances), `LaplaceFeasibility`, `Infeasible` |
 | `salbo.acquisition` | `ExpectedImprovement`, `PortfolioEI(mode="max" \| "mean" \| "min", cost_fn=...)` |
-| `salbo.search` | `ExactSearch`, `SAEASearch` (1-shot `LinkageEDA` + incumbent neighbors + immigrants), `AutoSearch` |
+| `salbo.search` | `ExactSearch`, `NicheSearch` (1-shot `NicheArchive` candidate pool), `AutoSearch` |
 | `salbo.batch` | `BatchSelector` (`thompson` / `auto`) and pending dedup |
 | `salbo.store` | `JsonlStore` atomic append and resume |
 | `salbo.optimizer` | `Optimizer` (`ask`, `ask_multi_context`, `tell`, `run`, `predict`, `best`, `best_per_context`, `parameter_importances`, `summary`) |
@@ -50,9 +50,8 @@ For tiny spaces with fewer than ~100 cheap configs, an exhaustive sweep is still
 | `Optimizer` | `minimize=True`, `n_init=None` (auto `8..20`), `min_feasible_for_model=3`, `seed=0` |
 | `RandomForestSurrogate` | `n_estimators=64`, `min_samples_leaf=1`, `min_samples_split=3`, `max_features="auto"`, `log_transform=True`, `per_output_threshold=8`, `n_jobs=1` |
 | `LaplaceFeasibility` | `n_estimators=64`, `min_samples_leaf=1`, `max_features="auto"`, `prior=1.0`, `n_jobs=1` |
-| `LinkageEDA` | `beta=4.0`, `alpha=0.5`, `su_floor=0.10`, `group_cap=4`, `max_block_cells=256`, `min_link_samples=12` |
 | `PortfolioEI` | `xi=0.01`, `mode="max" \| "mean" \| "min"`, `cost_fn=None` |
-| `AutoSearch` / `SAEASearch` | `exact_threshold=4000`, `pop_size=256`, `n_gens=2`, `mut_rate=0.15`, `cx_rate=0.7`, `random_pool=64` |
+| `AutoSearch` / `NicheSearch` | `exact_threshold=4000`, `pool_size=384` |
 | `BatchSelector` | `strategy="thompson" \| "auto"`, `explore_frac=0.125` |
 
 ## Building the Project
@@ -198,7 +197,7 @@ pairs = opt.ask_multi_context(shapes, n=8, max_per_context=2)
 
 ### Unit Tests
 
-All 35 module, mathematical-contract, and workflow tests run on CPU:
+All 31 module, mathematical-contract, and workflow tests run on CPU:
 
 ```bash
 pytest -q
